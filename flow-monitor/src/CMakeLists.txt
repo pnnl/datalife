@@ -93,6 +93,18 @@ target_link_libraries(monitor stdc++fs)
 # preloads the library with LD_BIND_NOW=1. dlsym() is in libdl before glibc 2.34.
 target_link_libraries(monitor ${CMAKE_DL_LIBS} -Wl,--no-undefined)
 target_include_directories(monitor PUBLIC ${MONITOR_INC_DIR})
+# The PORTUS telemeter's client library (the option is in ../CMakeLists.txt).
+# Its archives are named by their full paths, so that a shared library of the
+# same name is never taken for one, and their names stay inside libmonitor.so:
+# a preloaded library's names win over a program's, and a program that carries
+# the client library itself must keep its own copy.
+if(PORTUS_TELEMETER)
+    target_sources(monitor PRIVATE Telemeter.cpp ${MONITOR_INC_DIR}/Telemeter.h)
+    target_compile_definitions(monitor PRIVATE PORTUS_TELEMETER)
+    target_include_directories(monitor PRIVATE ${PORTUS_TELEMETER_INCLUDE_DIR})
+    target_link_libraries(monitor ${PORTUS_TELEMETER_ARCHIVES}
+        -Wl,--exclude-libs,${PORTUS_TELEMETER_ARCHIVES_KEPT_IN})
+endif()
 install(TARGETS monitor LIBRARY DESTINATION lib)
  
 install(FILES ../datalife-run 

@@ -64,6 +64,35 @@ if(TIMER_JSON)
     add_compile_definitions(TIMER_JSON)
 endif()
 
+# The PORTUS telemeter's client library, linked into the monitor (src/). Off
+# by default, and then nothing of it is looked for, compiled or linked.
+# PORTUS_TELEMETER_ROOT is a folder with the library's header in include/ and
+# its three static archives in lib/, as the telemeter's build installs them.
+option(PORTUS_TELEMETER "Link the PORTUS telemeter's client library into the monitor" OFF)
+if(PORTUS_TELEMETER)
+    set(PORTUS_TELEMETER_ROOT "" CACHE PATH "Folder with the PORTUS telemeter's client library: include/ and lib/")
+    if(NOT PORTUS_TELEMETER_ROOT)
+        message(FATAL_ERROR "PORTUS_TELEMETER is on and PORTUS_TELEMETER_ROOT is not given: name the folder that holds the client library's include/ and lib/.")
+    endif()
+    get_filename_component(PORTUS_TELEMETER_ROOT_FULL "${PORTUS_TELEMETER_ROOT}" ABSOLUTE)
+    set(PORTUS_TELEMETER_INCLUDE_DIR "${PORTUS_TELEMETER_ROOT_FULL}/include")
+    # In the order a static link needs: who uses comes before who is used.
+    set(PORTUS_TELEMETER_ARCHIVE_NAMES libportus_telemeter_client.a libtelemeter_schema.a libtelemeter_nanopb.a)
+    if(NOT EXISTS "${PORTUS_TELEMETER_INCLUDE_DIR}/portus_telemeter_client.h" OR IS_DIRECTORY "${PORTUS_TELEMETER_INCLUDE_DIR}/portus_telemeter_client.h")
+        message(FATAL_ERROR "PORTUS_TELEMETER is on and ${PORTUS_TELEMETER_INCLUDE_DIR}/portus_telemeter_client.h is not there.")
+    endif()
+    set(PORTUS_TELEMETER_ARCHIVES "")
+    foreach(archive ${PORTUS_TELEMETER_ARCHIVE_NAMES})
+        if(NOT EXISTS "${PORTUS_TELEMETER_ROOT_FULL}/lib/${archive}" OR IS_DIRECTORY "${PORTUS_TELEMETER_ROOT_FULL}/lib/${archive}")
+            message(FATAL_ERROR "PORTUS_TELEMETER is on and ${PORTUS_TELEMETER_ROOT_FULL}/lib/${archive} is not there.")
+        endif()
+        list(APPEND PORTUS_TELEMETER_ARCHIVES "${PORTUS_TELEMETER_ROOT_FULL}/lib/${archive}")
+    endforeach()
+    # The same names, as the linker takes them to keep what the archives define inside the monitor.
+    string(REPLACE ";" ":" PORTUS_TELEMETER_ARCHIVES_KEPT_IN "${PORTUS_TELEMETER_ARCHIVE_NAMES}")
+    message(STATUS "PORTUS telemeter client library: ${PORTUS_TELEMETER_ROOT_FULL}")
+endif()
+
 #****************************************************************************
 # 
 #****************************************************************************
