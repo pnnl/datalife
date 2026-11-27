@@ -21,7 +21,14 @@ make
 This will create the shared library at `build/src/libmonitor.so`.
 
 ### Optional: the PORTUS telemeter's client library
-`cmake -DPORTUS_TELEMETER=ON -DPORTUS_TELEMETER_ROOT=/path/to/prefix ..` links the PORTUS telemeter's client library into `libmonitor.so`. The prefix holds `include/portus_telemeter_client.h` and, in `lib/`, `libportus_telemeter_client.a`, `libtelemeter_schema.a` and `libtelemeter_nanopb.a`, as the telemeter's build installs them; a missing one stops the configuring. The option is off in a fresh build directory, and a build without it is the build described above; a build directory configured with it keeps it until `cmake -DPORTUS_TELEMETER=OFF ..` turns it off. With it, the library is inside `libmonitor.so` and its names are not shown outside; nothing uses it yet.
+`cmake -DPORTUS_TELEMETER=ON -DPORTUS_TELEMETER_ROOT=/path/to/prefix ..` links the PORTUS telemeter's client library into `libmonitor.so`. The prefix holds `include/portus_telemeter_client.h` and, in `lib/`, `libportus_telemeter_client.a`, `libtelemeter_schema.a` and `libtelemeter_nanopb.a`, as the telemeter's build installs them; a missing one stops the configuring. The option is off in a fresh build directory, and a build without it is the build described above; a build directory configured with it keeps it until `cmake -DPORTUS_TELEMETER=OFF ..` turns it off. With it, the library is inside `libmonitor.so` and its names are not shown outside.
+
+In such a build the variable `DATALIFE_TELEMETER` chooses, once per process, how the monitor reports:
+
+- unset, empty or `0`: through the monitor's files, as described in this README. The client library is not started and opens no descriptor.
+- `1`: through the client library, which is started when the monitor is loaded, with the identity the environment gives (`PORTUS_TELEMETER_LAUNCH_ID`, else one composed from `DATALIFE_TASK_NAME`, the pid and the host) and with the transport its own variables name (`PORTUS_TELEMETER_SOCKET`, `PORTUS_TELEMETER_SERVER`). The monitor then writes no trace file, none of the older statistics files and no task record, also where the library could not be started or found nothing to send to, and `DATALIFE_OUTPUT_PATH` need not be set. Any other value is taken as `1`.
+
+With `1` the monitor adds one line to its closing lines on standard error, under `MONITOR_PRINT_STATS` as they are: `[MONITOR] telemeter: pid <pid> started transport <socket|udp|none> sent <n> dropped <n> refused <n> outside <n>`, or `[MONITOR] telemeter: pid <pid> not started: <why>`. A value that is neither `0` nor `1` is said in a line before it; like the monitor's other closing lines, these are not printed with `MONITOR_PRINT_STATS=0` or by a process that ends by `_exit` or a signal. The library holds up to two descriptors until the process ends; a program's `close()` of one of them returns -1 with `EBADF`, and the descriptor stays. The library reports no event yet: the counts are 0.
 
 ## Usage
 
