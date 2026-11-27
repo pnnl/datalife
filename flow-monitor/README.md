@@ -20,6 +20,9 @@ make
 ```
 This will create the shared library at `build/src/libmonitor.so`.
 
+### Optional: the PORTUS telemeter's client library
+`cmake -DPORTUS_TELEMETER=ON -DPORTUS_TELEMETER_ROOT=/path/to/prefix ..` links the PORTUS telemeter's client library into `libmonitor.so`. The prefix holds `include/portus_telemeter_client.h` and, in `lib/`, `libportus_telemeter_client.a`, `libtelemeter_schema.a` and `libtelemeter_nanopb.a`, as the telemeter's build installs them; a missing one stops the configuring. The option is off in a fresh build directory, and a build without it is the build described above; a build directory configured with it keeps it until `cmake -DPORTUS_TELEMETER=OFF ..` turns it off. With it, the library is inside `libmonitor.so` and its names are not shown outside; nothing uses it yet.
+
 ## Usage
 
 The monitor is enabled by preloading the `libmonitor.so` library when launching an application.
