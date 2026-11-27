@@ -9,6 +9,9 @@
 #include "MonitorPathPolicy.h"
 #include "Request.h"
 #include "Timer.h"
+#ifdef PORTUS_TELEMETER
+#include "Telemeter.h"
+#endif
 #include "UnixIO.h"
 #include "lz4.h"
 #include "xxhash.h"
@@ -785,6 +788,11 @@ bool trackFileRenamed(const std::string &from, const std::string &to) {
         moveTrackStats(from, to);
     }
 
+#ifdef PORTUS_TELEMETER
+    if (telemeterOn()) {
+        return true; // no report file to read, rewrite or remove: the new name is followed in memory
+    }
+#endif
     if (!Config::dataLifeOutputPath.empty()) {
         const std::string pid = std::to_string(getpid());
         if (Config::enableJsonOutput) {
@@ -823,6 +831,27 @@ void TrackFile::close(int fd) {
     }
     Timer::recordFileSize(filename, file_size_bytes, file_alloc_bytes, file_size_source);
 
+#ifdef PORTUS_TELEMETER
+    if (telemeterOn()) {
+        // Through the client library: no report file, and no thread to write
+        // one. What the writers below drop from memory at a close, the access
+        // order and the block sequences of this file, is dropped here too.
+        std::lock_guard<SpinLock> stat_guard(trackFileStatLock());
+        for (auto *orders : {&trace_read_blk_order, &trace_write_blk_order}) {
+            auto entry = orders->find(filename);
+            if (entry != orders->end()) {
+                entry->second.clear();
+            }
+        }
+        for (auto *sequences : {&trace_read_blk_seq, &trace_write_blk_seq}) {
+            auto entry = sequences->find(filename);
+            if (entry != sequences->end()) {
+                std::vector<int>().swap(entry->second);
+            }
+        }
+        return;
+    }
+#endif
     // JSON mode: write JSON trace files
     if (Config::enableJsonOutput) {
 

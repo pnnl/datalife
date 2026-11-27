@@ -1,6 +1,9 @@
 #include "Timer.h"
 #include "MonitorPathPolicy.h"
 #include "Config.h"
+#ifdef PORTUS_TELEMETER
+#include "Telemeter.h"
+#endif
 #include <atomic>
 #include <fstream>
 #include <iostream>
@@ -131,7 +134,11 @@ Timer::~Timer() {
 #ifdef TIMER_JSON
     const bool task_name_set = !Config::task_name_env.empty() && Config::task_name_env != "task_name";
     std::unordered_map<std::thread::id, Timer::ThreadMetric*>::iterator itor;
+#ifdef PORTUS_TELEMETER
+    if (Config::printStats && !telemeterOn()) { // through the client library the monitor writes no task record
+#else
     if (Config::printStats) {
+#endif
         nlohmann::json jsonOutput;
         jsonOutput[myprogname] = nlohmann::json::object();
 

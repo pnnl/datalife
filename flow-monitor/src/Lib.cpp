@@ -47,6 +47,9 @@
 #include "Lib.h"
 #include "UrlDownload.h"
 #include "TrackFile.h"
+#ifdef PORTUS_TELEMETER
+#include "Telemeter.h"
+#endif
 #include <cassert>
 #include <errno.h>
 
@@ -265,6 +268,12 @@ void __attribute__((constructor)) monitorInit(void) {
         // internal-I/O bypasses, and some of them call these pointers.
         pthread_atfork(monitorForkPrepare, monitorForkParent, monitorForkChild);
 
+#ifdef PORTUS_TELEMETER
+        // After the pointers and the fork handlers above, and before the hooks
+        // work: the client library's own close() while it starts is the hook below.
+        telemeterStart();
+#endif
+
         //enable if running into issues with an application that launches child shells
         bool unsetLib = getenv("MONITOR_UNSET_LIB") ? atoi(getenv("MONITOR_UNSET_LIB")) : 0;
         if (unsetLib){
@@ -292,6 +301,9 @@ void __attribute__((destructor)) monitorCleanup(void) {
 
     if (Config::printStats) {
         std::cerr << "[MONITOR] " << "Exiting Client" << std::endl;
+#ifdef PORTUS_TELEMETER
+        telemeterClosingLine();
+#endif
         if (ConnectionPool::useCnt->size() > 0) {
             for (auto conUse : *ConnectionPool::useCnt) {
                 std::cerr << "[MONITOR] connection: " << conUse.first << " num_tx: " << conUse.second << " amount: " << (*ConnectionPool::stats)[conUse.first].first << " B time: " << (*ConnectionPool::stats)[conUse.first].second << " s avg BW: " << ((*ConnectionPool::stats)[conUse.first].first / (*ConnectionPool::stats)[conUse.first].second) / 1000000 << "MB/s" << std::endl;
@@ -573,6 +585,14 @@ int monitorClose(MonitorFile *file, unsigned int fp, int fd) {
 
 int close(int fd) {
     DPRINTF("Lib.cpp: Trying to close file with fd %d\n", fd);
+#ifdef PORTUS_TELEMETER
+    // The client library holds its descriptors until the process ends: to the
+    // program they are not open. Before the monitor's tables are touched.
+    if (telemeterHolds(fd)) {
+        errno = EBADF;
+        return -1;
+    }
+#endif
     // DataLife's own I/O can run inside the fork handlers, which hold the fd
     // map and registry locks; outerWrapper passes it straight to libc.
     if (isMonitorInternalIO()) {
