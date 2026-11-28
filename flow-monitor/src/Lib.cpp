@@ -1147,8 +1147,12 @@ int monitorFclose(MonitorFile *file, unsigned int pos, int fd, FILE *fp) {
     trackUnseenStreamIO(file, pos, fp);
   }
   // Push buffered stdio data to the descriptor first, so the size captured in
-  // TrackFile::close() (fstat while the fd is open) is the final one.
-  if (fp && unixfflush) {
+  // TrackFile::close() (fstat while the fd is open) is the final one. Only if
+  // there is any: on a stream the program was reading, fflush() moves the
+  // descriptor's offset back to where the program has read to. A process that
+  // shares the offset (the parent, after fork()) then reads on from there, and
+  // gets again what it already has in its own buffer.
+  if (fp && unixfflush && __fpending(fp) > 0) {
     (*unixfflush)(fp);
   }
 #ifdef TRACKFILECHANGES

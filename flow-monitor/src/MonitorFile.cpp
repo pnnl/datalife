@@ -130,29 +130,30 @@ bool MonitorFile::readMetaInfo() {
     MYDPRINTF("Trying to read meta info for file %s\n", _name.c_str());
     TIMEON(uint64_t t1 = Timer::getCurrentTime());
     auto start = Timer::getCurrentTime();
-    unixread_t unixRead = (unixread_t)dlsym(RTLD_NEXT, "read");
-    unixlseek_t unixlseek = (unixlseek_t)dlsym(RTLD_NEXT, "lseek");
-   
+    pread_t unixPread = (pread_t)dlsym(RTLD_NEXT, "pread");
+
     if (_fd < 0) {
         log(this) << "ERROR: Failed to open local metafile " << _metaName.c_str() << " : " << strerror(errno) << std::endl;
         return 0;
     }
 
-    int64_t fileSize = (*unixlseek)(_fd, 0L, SEEK_END);
-    (*unixlseek)(_fd, 0L, SEEK_SET);
-    // Not seekable (pipe, socket, tty): never consume bytes from it.
-    if (fileSize < 0) {
+    // The descriptor's offset is the program's. It is not always 0 here: for
+    // fopen(..., "a") the C library has put it at the end of the file, where
+    // ftell() then reports it. So nothing below moves it: the size comes from
+    // fstat() and the bytes are read at an offset of their own.
+    struct stat st;
+    // Not a regular file (pipe, socket, tty): never consume bytes from it.
+    if (fstat(_fd, &st) != 0 || !S_ISREG(st.st_mode)) {
         return 0;
     }
+    int64_t fileSize = st.st_size;
 
     // A meta descriptor starts with the MONITOR0.1 magic line (see checkMeta()).
     // Peek at that header only; a tracked data file fails the test here, so it
-    // is never slurped into memory, whatever its size. The application's file
-    // position is restored either way.
+    // is never slurped into memory, whatever its size.
     static const std::string monitorVersion("MONITOR0.1");
     char header[16] = {0};
-    int headerBytes = (*unixRead)(_fd, (void *)header, monitorVersion.length());
-    (*unixlseek)(_fd, 0L, SEEK_SET);
+    int headerBytes = (*unixPread)(_fd, (void *)header, monitorVersion.length(), 0);
     if (headerBytes != (int)monitorVersion.length() ||
         monitorVersion.compare(0, monitorVersion.length(), header, monitorVersion.length()) != 0) {
         return 0;
@@ -165,10 +166,7 @@ bool MonitorFile::readMetaInfo() {
         return 0;
     }
     char *meta = new char[fileSize + 1];
-    int ret = (*unixRead)(_fd, (void *)meta, fileSize);
-
-    // Restore file position to beginning so subsequent reads work correctly
-    (*unixlseek)(_fd, 0L, SEEK_SET);
+    int ret = (*unixPread)(_fd, (void *)meta, fileSize, 0);
 
     if (ret < 0) {
         // std::cout << "ERROR: Failed to read local metafile: " << strerror(errno) << std::endl;
