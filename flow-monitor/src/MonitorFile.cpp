@@ -346,12 +346,31 @@ bool MonitorFile::regularFile() {
 
 uint32_t MonitorFile::newFilePosIndex() {
     uint32_t ret;
-    std::unique_lock<std::mutex> lock(_fpMutex);
+    // The fork prepare handler waits for this lock with the registry and fd map
+    // locks held. What this thread does while it has the lock must therefore
+    // not wait for one of those: the I/O of a signal handler that interrupts it
+    // here, or an allocator's mmap(), counts as the library's own and takes none.
+    ScopedMonitorInternalIO internal_io;
+    std::unique_lock<CountedMutex> lock(_fpMutex);
     ret = _filePos.add();
     _streamRecorded.add();
     _eof.push_back(false);
     lock.unlock();
     return ret;
+}
+
+void MonitorFile::lockFilePositionsForFork() {
+    for (auto it = Trackable<std::string, MonitorFile *>::begin();
+         it != Trackable<std::string, MonitorFile *>::end(); ++it) {
+        it->second->_fpMutex.lock();
+    }
+}
+
+void MonitorFile::unlockFilePositionsForFork() {
+    for (auto it = Trackable<std::string, MonitorFile *>::begin();
+         it != Trackable<std::string, MonitorFile *>::end(); ++it) {
+        it->second->_fpMutex.unlock();
+    }
 }
 
 uint64_t MonitorFile::filePos(uint32_t index) {

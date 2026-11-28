@@ -93,7 +93,10 @@ public:
 // the I/O paths nest them (mmap takes a registry under the fd map lock, open
 // takes the trace-stat lock under a registry lock). Each is held only for an
 // in-memory update, so fork() waits briefly and the child gets them unlocked,
-// with the maps they guard intact. vLock and the per-stream locks are held
+// with the maps they guard intact. Last come the position locks of the files in
+// the registry (MonitorFile::newFilePosIndex()): a thread takes one with no
+// other DataLife lock held, after it has left the registry, so nothing else
+// keeps it out while fork() runs. vLock and the per-stream locks are held
 // across the real I/O call, which can take long, so fork() does not wait for
 // them; the child resets them instead.
 //
@@ -121,9 +124,11 @@ static void monitorForkPrepare(void) {
     Trackable<std::string, MonitorFile *>::registryLock().writerLock();
     Trackable<int, MonitorFileDescriptor *>::registryLock().writerLock();
     trackFileStatLock().lock();
+    MonitorFile::lockFilePositionsForFork();
 }
 
 static void monitorForkRelease(void) {
+    MonitorFile::unlockFilePositionsForFork();
     trackFileStatLock().unlock();
     Trackable<int, MonitorFileDescriptor *>::registryLock().writerUnlock();
     Trackable<std::string, MonitorFile *>::registryLock().writerUnlock();
@@ -147,6 +152,16 @@ static void monitorForkChild(void) {
     if (skippedForks != 0) {
         --skippedForks;
     } else {
+        // A thread that was about to read a registry may have counted itself
+        // as a reader after prepare saw none (ReaderWriterLock::readerLock()
+        // counts, then looks for a writer and takes the count back). The
+        // parent's thread takes it back; in the child it would stay, and the
+        // next writer would wait for it forever. This thread reads none. Done
+        // before the locks are released: a fork() from a signal handler in
+        // between must find this thread still holding locks, and take none.
+        Trackable<FILE *, MonitorFileStream *>::registryLock().resetAfterFork();
+        Trackable<std::string, MonitorFile *>::registryLock().resetAfterFork();
+        Trackable<int, MonitorFileDescriptor *>::registryLock().resetAfterFork();
         monitorForkRelease();
         vLock.resetAfterFork();
         for (auto it = Trackable<FILE *, MonitorFileStream *>::begin();
