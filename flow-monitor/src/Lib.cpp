@@ -1142,6 +1142,7 @@ static bool monitoredStream(FILE *fp, MonitorFile *&file, unsigned int &pos) {
 
 int monitorFclose(MonitorFile *file, unsigned int pos, int fd, FILE *fp) {
   DPRINTF("Lib.cpp: In monitor fclose \n");
+  int flush_errno = 0;
   if (fp) {
     StreamLock lock(fp);
     trackUnseenStreamIO(file, pos, fp);
@@ -1152,8 +1153,10 @@ int monitorFclose(MonitorFile *file, unsigned int pos, int fd, FILE *fp) {
     // shares the offset (the parent, after fork()) then reads on from there, and
     // gets again what it already has in its own buffer. Under the stream's
     // lock, like every look at its buffer.
-    if (unixfflush && __fpending(fp) > 0) {
-      (*unixfflush)(fp);
+    // If the data cannot be written (a full disk), the C library drops it, and
+    // the fclose() below finds an empty buffer and succeeds: keep the error.
+    if (unixfflush && __fpending(fp) > 0 && (*unixfflush)(fp) != 0) {
+      flush_errno = errno;
     }
   }
 #ifdef TRACKFILECHANGES
@@ -1169,7 +1172,13 @@ int monitorFclose(MonitorFile *file, unsigned int pos, int fd, FILE *fp) {
 // #ifdef TRACKFILECHANGES
 //     return 0;
 // #else
-    return (*unixfclose)(fp);
+    int ret = (*unixfclose)(fp);
+    if (ret == 0 && flush_errno != 0) {
+        // What fclose() returns by itself when it cannot write the buffer.
+        errno = flush_errno;
+        ret = EOF;
+    }
+    return ret;
 // #endif
 }
 
