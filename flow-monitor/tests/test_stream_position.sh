@@ -81,7 +81,8 @@ int main(int argc, char **argv) {
         perror("fdopen");
         return 1;
     }
-    fprintf(results, "position of a stream from fdopen() at offset 4: %ld, first byte '%c'\n", ftell(fp), fgetc(fp));
+    long start = ftell(fp);
+    fprintf(results, "position of a stream from fdopen() at offset 4: %ld, first byte '%c'\n", start, fgetc(fp));
     fclose(fp);
 
     /* A child closes a stream the parent goes on reading. */
@@ -121,9 +122,14 @@ int main(int argc, char **argv) {
     /* The flush before a close is still made where it is needed: the size
        recorded at fclose() includes what was in the stream's buffer. */
     fp = fopen("data-written", "w");
-    static char block[5000];
+    char block[100];
     memset(block, 'w', sizeof block);
-    if (!fp || fwrite(block, 1, sizeof block, fp) != sizeof block || fclose(fp) != 0) {
+    for (int i = 0; fp && i < 50; i++) { /* 5000 bytes; the last 904 are still in the buffer at fclose() */
+        if (fwrite(block, 1, sizeof block, fp) != sizeof block) {
+            fp = NULL;
+        }
+    }
+    if (!fp || fclose(fp) != 0) {
         perror("data-written");
         return 1;
     }
@@ -135,7 +141,7 @@ EOF
 cc -Wall -Wextra -Werror "$test_root/stream_position.c" -o "$test_root/stream_position"
 
 mkdir -p "$test_root/work-plain"
-if ! timeout 20 "$test_root/stream_position" "$test_root/work-plain" "$test_root/results-plain" \
+if ! timeout 20 env -u LD_PRELOAD "$test_root/stream_position" "$test_root/work-plain" "$test_root/results-plain" \
     >"$test_root/output-plain" 2>&1; then
     echo "the test program failed without the library:" >&2
     tail -n 20 "$test_root/output-plain" >&2

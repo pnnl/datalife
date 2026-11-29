@@ -152,6 +152,11 @@ bool MonitorFile::readMetaInfo() {
     // Peek at that header only; a tracked data file fails the test here, so it
     // is never slurped into memory, whatever its size.
     static const std::string monitorVersion("MONITOR0.1");
+    // Too short to hold one: a new file, or a file of /proc, which has no size
+    // and makes up its content when it is read. Not read at all.
+    if (fileSize < (int64_t)monitorVersion.length()) {
+        return 0;
+    }
     char header[16] = {0};
     int headerBytes = (*unixPread)(_fd, (void *)header, monitorVersion.length(), 0);
     if (headerBytes != (int)monitorVersion.length() ||
