@@ -131,6 +131,13 @@ Timer::~Timer() {
     char hostname[256];
     std::string host_name = (gethostname(hostname, sizeof(hostname)) == 0) ? hostname : "unknown_host";
 
+#ifdef PORTUS_TELEMETER
+    // The task's end and the stream's tally, here where the numbers are ready
+    // and before what depends on TIMER_JSON and on MONITOR_PRINT_STATS: a
+    // build without the one and a run without the other send them as well.
+    telemeterTaskEnd(_task_start_epoch_ns, io_time_s, io_busy_ns, compute_time_s, io_calls);
+#endif
+
 #ifdef TIMER_JSON
     const bool task_name_set = !Config::task_name_env.empty() && Config::task_name_env != "task_name";
     std::unordered_map<std::thread::id, Timer::ThreadMetric*>::iterator itor;

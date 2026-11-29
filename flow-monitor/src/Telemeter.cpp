@@ -21,6 +21,19 @@ bool started = false;              // and the library took the start
 char notStarted[96] = "";          // else why it did not
 char declined[33] = "";            // a value that is neither 0 nor 1, as far as it is printed
 
+// Seconds as whole nanoseconds, never out of the field's range: a
+// conversion of a number that does not fit would be undefined.
+uint64_t nanoseconds(double seconds) {
+    const double ns = seconds * 1e9;
+    if (!(ns > 0)) {
+        return 0; // negative, zero, or no number
+    }
+    if (ns >= 18446744073709551616.0) {
+        return UINT64_MAX; // 2^64 and more
+    }
+    return (uint64_t)(ns + 0.5); // the largest number under 2^64 that a double holds stays itself
+}
+
 const char *transportName(int transport) {
     switch (transport) {
     case PORTUS_TELEMETER_TRANSPORT_SOCKET:
@@ -68,12 +81,35 @@ void telemeterStart() {
                  PORTUS_TELEMETER_MAX_ID_BYTES);
         return;
     }
-    const int status = portus_telemeter_init(&identity, PORTUS_TELEMETER_DATALIFE);
+    const int status = portus_telemeter_init(&identity, PORTUS_TELEMETER_DATALIFE_LIBRARY);
     if (status != PORTUS_TELEMETER_OK) {
         snprintf(notStarted, sizeof notStarted, "the library declined the start, status %d", status);
         return;
     }
     started = true;
+    // The task's start. The sender is the task itself, so no host is named
+    // beside the one every event carries.
+    portus_telemeter_task_started(nullptr);
+}
+
+void telemeterTaskEnd(uint64_t started_ns, double io_time_s, uint64_t io_busy_time_ns,
+                      double compute_time_s, uint64_t io_calls) {
+    if (!started) {
+        return; // a library that declined its start is sent nothing
+    }
+    // The library calls nothing the monitor hooks here; marked all the same,
+    // as its start is.
+    ScopedMonitorInternalIO internal_io;
+    struct portus_telemeter_task_end end;
+    memset(&end, 0, sizeof end);
+    end.exit_code = 0; // the monitor does not know it, and writes none into its task record either
+    end.started_ns = started_ns;
+    end.io_time_ns = nanoseconds(io_time_s);
+    end.io_busy_time_ns = io_busy_time_ns;
+    end.compute_time_ns = nanoseconds(compute_time_s);
+    end.io_calls = io_calls;
+    portus_telemeter_task_finished(&end);
+    portus_telemeter_finish();
 }
 
 bool telemeterOn() {
@@ -106,10 +142,11 @@ void telemeterClosingLine() {
         memset(&counters, 0, sizeof counters);
         portus_telemeter_counters(&counters);
         length += snprintf(line + length, sizeof line - length,
-                           "[MONITOR] telemeter: pid %ld started transport %s sent %llu dropped %llu refused %llu outside %llu\n",
+                           "[MONITOR] telemeter: pid %ld started transport %s sent %llu dropped %llu refused %llu outside %llu tally %s\n",
                            pid, transportName(counters.transport),
                            (unsigned long long)counters.events_sent, (unsigned long long)counters.events_dropped,
-                           (unsigned long long)counters.events_refused, (unsigned long long)counters.calls_outside);
+                           (unsigned long long)counters.events_refused, (unsigned long long)counters.calls_outside,
+                           counters.tally_sent ? "sent" : "not sent");
     }
     if (length > (int)sizeof line - 1) {
         length = (int)sizeof line - 1; // snprintf says what it would have written

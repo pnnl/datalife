@@ -301,9 +301,6 @@ void __attribute__((destructor)) monitorCleanup(void) {
 
     if (Config::printStats) {
         std::cerr << "[MONITOR] " << "Exiting Client" << std::endl;
-#ifdef PORTUS_TELEMETER
-        telemeterClosingLine();
-#endif
         if (ConnectionPool::useCnt->size() > 0) {
             for (auto conUse : *ConnectionPool::useCnt) {
                 std::cerr << "[MONITOR] connection: " << conUse.first << " num_tx: " << conUse.second << " amount: " << (*ConnectionPool::stats)[conUse.first].first << " B time: " << (*ConnectionPool::stats)[conUse.first].second << " s avg BW: " << ((*ConnectionPool::stats)[conUse.first].first / (*ConnectionPool::stats)[conUse.first].second) / 1000000 << "MB/s" << std::endl;
@@ -324,6 +321,12 @@ void __attribute__((destructor)) monitorCleanup(void) {
     timer->end(Timer::MetricType::monitor, Timer::Metric::destructor);
 
     delete timer;
+#ifdef PORTUS_TELEMETER
+    // Behind the task's end and the tally, which the timer's destructor sends.
+    if (Config::printStats) {
+        telemeterClosingLine();
+    }
+#endif
 }
 
 std::string getFileNameFromFd(int fd) {
