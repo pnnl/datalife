@@ -21,9 +21,10 @@ trap 'rm -rf "$test_root"' EXIT
 # the final size of the file. It used to drop the result: the C library discards
 # a buffer it could not write, so the real fclose() found nothing left to write
 # and the program was told that all was well.
-# Two ways to make the write fail: /dev/full, and a regular file under a file
-# size limit of 0. What the program sees is written to a file and compared with
-# a run without the library.
+# Three ways to make the write fail: /dev/full, a regular file under a file size
+# limit of 0, and a wide character that cannot be converted to the encoding of
+# its stream (that one fails without setting errno). What the program sees is
+# written to a file and compared with a run without the library.
 cat >"$test_root/fclose_error.c" <<'EOF'
 #define _GNU_SOURCE
 #include <errno.h>
@@ -31,7 +32,9 @@ cat >"$test_root/fclose_error.c" <<'EOF'
 #include <stdio.h>
 #include <string.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <unistd.h>
+#include <wchar.h>
 
 static void report(FILE *results, const char *what, int ret, int error) {
     fprintf(results, "fclose() of %s: %d, errno %d (%s)\n", what, ret, ret ? error : 0, ret ? strerror(error) : "none");
@@ -48,8 +51,10 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    /* A device that takes no data. */
-    FILE *fp = fopen("/dev/full", "w");
+    /* A device that takes no data. Only if it is one: where it is missing,
+       fopen() would make a regular file of that name. */
+    struct stat st;
+    FILE *fp = stat("/dev/full", &st) == 0 && S_ISCHR(st.st_mode) ? fopen("/dev/full", "w") : NULL;
     if (!fp) {
         fprintf(results, "/dev/full cannot be opened\n");
     } else {
@@ -83,6 +88,19 @@ int main(int argc, char **argv) {
         return 1;
     }
     report(results, "a file that may not grow, with buffered data", ret, error);
+
+    /* A wide character with no form in the stream's encoding. The C library
+       says nothing in errno about this failure, so it is not compared. */
+    fp = fopen("data-wide", "w,ccs=UTF-16LE");
+    if (!fp) {
+        fprintf(results, "a stream with an encoding cannot be opened\n");
+    } else {
+        wint_t put = fputwc((wchar_t)0xd800, fp);
+        errno = 0; /* an older error must not stand in for this one */
+        ret = fclose(fp);
+        fprintf(results, "fclose() of a stream with a wide character that cannot be converted (fputwc %s): %d\n",
+                put == WEOF ? "failed" : "succeeded", ret);
+    }
 
     /* Nothing changes where the data can be written, or there is none. */
     fp = fopen("data-written", "w");
@@ -118,6 +136,12 @@ if ! timeout 20 env -u LD_PRELOAD "$test_root/fclose_error" "$test_root/work-pla
     tail -n 20 "$test_root/output-plain" >&2
     exit 1
 fi
+# The comparison below says nothing unless a close did fail.
+if ! grep -q '^fclose() of a file that may not grow, with buffered data: -1,' "$test_root/results-plain"; then
+    echo "a file size limit of 0 does not make fclose() fail here, without the library:" >&2
+    cat "$test_root/results-plain" >&2
+    exit 1
+fi
 
 run_case() {
     local mode=$1
@@ -143,17 +167,28 @@ run_case() {
         exit 1
     fi
 
-    # The files were traced: the comparison above was made with the library at work.
-    if [[ $mode -eq 1 ]]; then
-        local name
-        for name in data-limited data-written; do
-            if [[ -z $(compgen -G "$traces/$name.*.w_blk_trace.json" || true) ]]; then
-                echo "no write trace of $name in $traces:" >&2
-                ls "$traces" >&2
-                exit 1
-            fi
-        done
+    # The comparison above was made with the library at work: it traced the file
+    # that took its data and, where there is one, /dev/full. With JSON output
+    # the trace is there only if writes were recorded; the older output has a
+    # header for every traced file. (Not looked at for data-limited, where the
+    # limit also stops the library from writing the trace at the close, nor for
+    # data-wide, where nothing reaches the file.)
+    local names=(data-written) name trace
+    if grep -q '^fclose() of a stream on /dev/full' "$test_root/results-plain"; then
+        names+=(full)
     fi
+    for name in "${names[@]}"; do
+        if [[ $mode -eq 1 ]]; then
+            trace=$(compgen -G "$traces/$name.*.w_blk_trace.json" | head -n 1 || true)
+        else
+            trace=$(compgen -G "$traces/${name}_*_w_stat" | head -n 1 || true)
+        fi
+        if [[ -z $trace || ! -s $trace ]]; then
+            echo "no write trace of $name in $traces (DATALIFE_JSON_OUTPUT=$mode):" >&2
+            ls -l "$traces" >&2
+            exit 1
+        fi
+    done
 }
 
 run_case 0

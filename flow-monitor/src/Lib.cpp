@@ -1142,6 +1142,7 @@ static bool monitoredStream(FILE *fp, MonitorFile *&file, unsigned int &pos) {
 
 int monitorFclose(MonitorFile *file, unsigned int pos, int fd, FILE *fp) {
   DPRINTF("Lib.cpp: In monitor fclose \n");
+  bool flush_failed = false;
   int flush_errno = 0;
   if (fp) {
     StreamLock lock(fp);
@@ -1155,7 +1156,10 @@ int monitorFclose(MonitorFile *file, unsigned int pos, int fd, FILE *fp) {
     // lock, like every look at its buffer.
     // If the data cannot be written (a full disk), the C library drops it, and
     // the fclose() below finds an empty buffer and succeeds: keep the error.
+    // The result, not errno, says that it failed: a wide character that cannot
+    // be converted fails the flush and leaves errno as it was.
     if (unixfflush && __fpending(fp) > 0 && (*unixfflush)(fp) != 0) {
+      flush_failed = true;
       flush_errno = errno;
     }
   }
@@ -1173,7 +1177,7 @@ int monitorFclose(MonitorFile *file, unsigned int pos, int fd, FILE *fp) {
 //     return 0;
 // #else
     int ret = (*unixfclose)(fp);
-    if (ret == 0 && flush_errno != 0) {
+    if (ret == 0 && flush_failed) {
         // What fclose() returns by itself when it cannot write the buffer.
         errno = flush_errno;
         ret = EOF;
