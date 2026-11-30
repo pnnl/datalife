@@ -3,9 +3,11 @@
 
 #include "Telemeter.h"
 
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <time.h>
 #include <unistd.h>
 
 #include "MonitorPathPolicy.h"
@@ -20,6 +22,93 @@ bool on = false;                   // DATALIFE_TELEMETER chose the client librar
 bool started = false;              // and the library took the start
 char notStarted[96] = "";          // else why it did not
 char declined[33] = "";            // a value that is neither 0 nor 1, as far as it is printed
+
+// The lock of a close's report, and what the process's end reads. Atomics
+// with no constructor of their own, for the same reason; a forked child
+// sets them back in telemeterForkChild().
+std::atomic<bool> reporting(false);        // the lock among closes, from telemeterReportBegin() to telemeterReportEnd()
+std::atomic<bool> ended(false);            // the process's end has begun: no close is let in
+std::atomic<int64_t> pending(0);           // closes that are registered: between their begin and their end
+std::atomic<uint64_t> notReported(0);      // closes that had something to report and were not let in
+uint64_t owedAtEnd = 0;                    // notReported as the process's end read it: what withheld the tally
+
+const int64_t LOCK_WAIT_NS = 100 * 1000 * 1000;
+
+int64_t monotonicNs() {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (int64_t)now.tv_sec * 1000000000 + now.tv_nsec;
+}
+
+void shortPause() {
+    const struct timespec pause = {0, 50 * 1000};
+    nanosleep(&pause, nullptr);
+}
+
+// The lock among closes, or false after LOCK_WAIT_NS. No thread is woken by
+// another: a holder has it briefly, so a waiter looks again after a short
+// sleep, and a holder that never gives it back costs the waiter the limit.
+bool lockReport() {
+    const int64_t deadline = monotonicNs() + LOCK_WAIT_NS;
+    for (;;) {
+        bool expected = false;
+        if (reporting.compare_exchange_strong(expected, true)) {
+            return true;
+        }
+        if (monotonicNs() >= deadline) {
+            return false;
+        }
+        shortPause();
+    }
+}
+
+// Whether no close is registered, waited for until LOCK_WAIT_NS have gone.
+bool noClosePending() {
+    const int64_t deadline = monotonicNs() + LOCK_WAIT_NS;
+    while (pending.load() != 0) {
+        if (monotonicNs() >= deadline) {
+            return false;
+        }
+        shortPause();
+    }
+    return true;
+}
+
+// Whether the bytes are UTF-8 as a protobuf string must be: no overlong
+// form, no surrogate, nothing above U+10FFFF.
+bool isText(const unsigned char *bytes, size_t length) {
+    for (size_t i = 0; i < length;) {
+        const unsigned char lead = bytes[i];
+        size_t more;
+        uint32_t code, least;
+        if (lead < 0x80) {
+            ++i;
+            continue;
+        } else if ((lead & 0xE0) == 0xC0) {
+            more = 1, code = lead & 0x1F, least = 0x80;
+        } else if ((lead & 0xF0) == 0xE0) {
+            more = 2, code = lead & 0x0F, least = 0x800;
+        } else if ((lead & 0xF8) == 0xF0) {
+            more = 3, code = lead & 0x07, least = 0x10000;
+        } else {
+            return false;
+        }
+        if (length - i <= more) {
+            return false;
+        }
+        for (size_t k = 1; k <= more; ++k) {
+            if ((bytes[i + k] & 0xC0) != 0x80) {
+                return false;
+            }
+            code = (code << 6) | (bytes[i + k] & 0x3F);
+        }
+        if (code < least || code > 0x10FFFF || (code >= 0xD800 && code <= 0xDFFF)) {
+            return false;
+        }
+        i += more + 1;
+    }
+    return true;
+}
 
 // Seconds as whole nanoseconds, never out of the field's range: a
 // conversion of a number that does not fit would be undefined.
@@ -92,11 +181,73 @@ void telemeterStart() {
     portus_telemeter_task_started(nullptr);
 }
 
+int telemeterReportBegin() {
+    if (!started) {
+        return TELEMETER_SKIP; // a library that declined its start is sent nothing
+    }
+    // Registered first, and only then the look at whether the end has begun:
+    // the end says so first and only then reads the registrations. So the
+    // end waits for every close it does not turn away here.
+    pending.fetch_add(1);
+    if (ended.load()) {
+        return TELEMETER_MISSED;
+    }
+    return lockReport() ? TELEMETER_REPORT : TELEMETER_MISSED;
+}
+
+void telemeterReportEnd(int admitted, bool owed) {
+    if (admitted == TELEMETER_SKIP) {
+        return;
+    }
+    if (admitted == TELEMETER_REPORT) {
+        reporting.store(false);
+    } else if (owed) {
+        notReported.fetch_add(1); // before the registration is given back: the end reads it after the registrations
+    }
+    pending.fetch_sub(1);
+}
+
+void telemeterFileAccess(const std::string &name, bool is_read, uint64_t access_count,
+                         uint64_t transferred_bytes, int64_t file_size_bytes, uint64_t closed_ns) {
+    const size_t slash = name.find_last_of('/');
+    const char *base = name.c_str() + (slash == std::string::npos ? 0 : slash + 1);
+    const size_t base_length = name.size() - (size_t)(base - name.c_str());
+    char id[PORTUS_TELEMETER_MAX_ID_BYTES + 1] = "";
+    if (base_length <= PORTUS_TELEMETER_MAX_ID_BYTES && isText((const unsigned char *)base, base_length)) {
+        memcpy(id, base, base_length);
+        id[base_length] = '\0';
+    } // else no id: the server knows the file by its path
+
+    struct portus_telemeter_access access;
+    memset(&access, 0, sizeof access);
+    access.path = name.data();
+    access.path_length = name.size();
+    access.file_id = id;
+    access.direction = is_read ? PORTUS_TELEMETER_READ : PORTUS_TELEMETER_WRITE;
+    access.access_count = access_count;
+    access.transferred_bytes = transferred_bytes;
+    access.first_access_ns = 0; // the monitor keeps the time of the open, which is not it
+    access.last_access_ns = closed_ns;
+    access.file_size_bytes = file_size_bytes > 0 ? (uint64_t)file_size_bytes : 0; // 0 also where it could not be taken
+    portus_telemeter_file_access(&access);
+}
+
+void telemeterForkChild() {
+    reporting.store(false);
+    pending.store(0);
+    notReported.store(0);
+}
+
 void telemeterTaskEnd(uint64_t started_ns, double io_time_s, uint64_t io_busy_time_ns,
                       double compute_time_s, uint64_t io_calls) {
     if (!started) {
         return; // a library that declined its start is sent nothing
     }
+    // No close is let in from here on, and the closes that are registered
+    // end first: the library's finish is for a moment when no event call is
+    // under way.
+    ended.store(true);
+    const bool quiet = noClosePending();
     // The library calls nothing the monitor hooks here; marked all the same,
     // as its start is.
     ScopedMonitorInternalIO internal_io;
@@ -109,7 +260,12 @@ void telemeterTaskEnd(uint64_t started_ns, double io_time_s, uint64_t io_busy_ti
     end.compute_time_ns = nanoseconds(compute_time_s);
     end.io_calls = io_calls;
     portus_telemeter_task_finished(&end);
-    portus_telemeter_finish();
+    // No tally where a close's report may still be under way, or where a
+    // close was not reported: the tally would call the stream whole.
+    owedAtEnd = notReported.load();
+    if (quiet && owedAtEnd == 0) {
+        portus_telemeter_finish();
+    }
 }
 
 bool telemeterOn() {
@@ -138,6 +294,10 @@ void telemeterClosingLine() {
     if (!started) {
         length += snprintf(line + length, sizeof line - length, "[MONITOR] telemeter: pid %ld not started: %s\n", pid, notStarted);
     } else {
+        const unsigned long long missed = (unsigned long long)owedAtEnd; // what the end knew of
+        if (missed != 0 && length < (int)sizeof line) {
+            length += snprintf(line + length, sizeof line - length, "[MONITOR] telemeter: pid %ld not reported: %llu closes\n", pid, missed);
+        }
         struct portus_telemeter_counters counters;
         memset(&counters, 0, sizeof counters);
         portus_telemeter_counters(&counters);

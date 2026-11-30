@@ -162,6 +162,9 @@ static void monitorForkChild(void) {
         }
         trackFileForkChildReset();
     }
+#ifdef PORTUS_TELEMETER
+    telemeterForkChild(); // also where the resets above were skipped: it takes no lock of the monitor's
+#endif
     leaveMonitorInternalIO();
 }
 

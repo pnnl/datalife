@@ -219,7 +219,13 @@ void TrackFile::recordAccess(bool isWrite, off_t pos, ssize_t bytes) {
     std::lock_guard<SpinLock> stat_guard(trackFileStatLock());
 
     // JSON mode: track block access patterns
+#ifdef PORTUS_TELEMETER
+    // Through the client library too, in either file mode: this summary is
+    // how a close knows which directions were accessed since the last one.
+    if (Config::enableJsonOutput || telemeterOn()) {
+#else
     if (Config::enableJsonOutput) {
+#endif
         const int start_block = first_byte / BLK_SIZE;
         const int end_block = last_byte / BLK_SIZE;
         auto &trace_vector = (isWrite ? trace_write_blk_order : trace_read_blk_order)[_name];
@@ -834,19 +840,50 @@ void TrackFile::close(int fd) {
 #ifdef PORTUS_TELEMETER
     if (telemeterOn()) {
         // Through the client library: no report file, and no thread to write
-        // one. What the writers below drop from memory at a close, the access
-        // order and the block sequences of this file, is dropped here too.
-        std::lock_guard<SpinLock> stat_guard(trackFileStatLock());
-        for (auto *orders : {&trace_read_blk_order, &trace_write_blk_order}) {
-            auto entry = orders->find(filename);
-            if (entry != orders->end()) {
-                entry->second.clear();
+        // one. For each direction a JSON trace file would have been written
+        // for, the one accessed since the last close under this name, one
+        // event with the totals that file would hold, in this thread.
+        struct Report { // registered and, where it is let in, locked, from here to every way out
+            int admitted;
+            bool owed;
+            Report() : admitted(telemeterReportBegin()), owed(false) {}
+            ~Report() { telemeterReportEnd(admitted, owed); }
+        } report;
+        const uint64_t closed_ns = Timer::epochNs(); // after the lock: the reports' times are in the reports' order
+        std::string named;
+        bool was_read = false, was_written = false;
+        uint64_t read_count = 0, read_bytes = 0, write_count = 0, write_bytes = 0;
+        {
+            std::lock_guard<SpinLock> stat_guard(trackFileStatLock());
+            named = _name; // under the lock; name() would take it a second time
+            auto read_order = trace_read_blk_order.find(named);
+            if (read_order != trace_read_blk_order.end() && !read_order->second.empty()) {
+                was_read = true;
+                blockTotals(named, /*is_read=*/true, read_count, read_bytes);
+                read_order->second.clear();
+            }
+            auto write_order = trace_write_blk_order.find(named);
+            if (write_order != trace_write_blk_order.end() && !write_order->second.empty()) {
+                was_written = true;
+                blockTotals(named, /*is_read=*/false, write_count, write_bytes);
+                write_order->second.clear();
+            }
+            // The block sequences are for the older files alone: dropped, as their writer drops them.
+            for (auto *sequences : {&trace_read_blk_seq, &trace_write_blk_seq}) {
+                auto entry = sequences->find(named);
+                if (entry != sequences->end()) {
+                    std::vector<int>().swap(entry->second);
+                }
             }
         }
-        for (auto *sequences : {&trace_read_blk_seq, &trace_write_blk_seq}) {
-            auto entry = sequences->find(filename);
-            if (entry != sequences->end()) {
-                std::vector<int>().swap(entry->second);
+        // The sends, with the monitor's lock given back: every monitored read and write waits for it.
+        report.owed = was_read || was_written;
+        if (report.admitted == TELEMETER_REPORT) {
+            if (was_read) {
+                telemeterFileAccess(named, /*is_read=*/true, read_count, read_bytes, file_size_bytes, closed_ns);
+            }
+            if (was_written) {
+                telemeterFileAccess(named, /*is_read=*/false, write_count, write_bytes, file_size_bytes, closed_ns);
             }
         }
         return;

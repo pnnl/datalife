@@ -17,7 +17,8 @@
 //                       no task record, whether the library could be started
 //                       or not and whether it found anything to send to.
 //                       Where the library was started the process sends its
-//                       start when the monitor is loaded, and its end and
+//                       start when the monitor is loaded, a file's accesses
+//                       at each close of a tracked file, and its end and
 //                       the stream's tally when the monitor is unloaded.
 //   anything else       as 1: a mistyped value never brings the files back.
 //                       It is said in a line with the monitor's closing
@@ -33,6 +34,7 @@
 #ifdef PORTUS_TELEMETER
 
 #include <cstdint>
+#include <string>
 
 #define TELEMETER_HIDDEN __attribute__((visibility("hidden")))
 
@@ -43,11 +45,62 @@
 // and before the hooks work.
 TELEMETER_HIDDEN void telemeterStart();
 
+// A close's report: the accesses of one tracked file, sent in the thread
+// that closes. A close registers itself in telemeterReportBegin(), before
+// anything else, and gives the registration back in telemeterReportEnd():
+// the process's end waits for every close that registered before it began,
+// and lets none in afterwards. Among the closes one lock of this file's own
+// holds from telemeterReportBegin() to telemeterReportEnd(), around the
+// reading of the file's numbers and the sends, so that two closes of one
+// name in two threads are reported in the order their numbers were read.
+// A wait for that lock ends after 100 ms. A send does not block, so the
+// lock is held for as long as the monitor's own lock for its numbers takes
+// and two sends; the limit is for a thread stopped while it holds it.
+//
+//   TELEMETER_REPORT  the lock is held: read the numbers, call
+//                     telemeterFileAccess() for each direction.
+//   TELEMETER_MISSED  nothing is to be sent: the lock was not had in time,
+//                     or the process's end has begun.
+//   TELEMETER_SKIP    nothing is to be sent and nothing is owed: the library
+//                     was not started.
+//
+// telemeterReportEnd() takes what telemeterReportBegin() gave, and whether
+// the close had something to report. A close that had and was not let in
+// is counted, before its registration is given back: the process then
+// sends no tally, and the telemeter's server says of its stream that its
+// loss is unknown. Call it on every way out of the close; it is made for a
+// destructor.
+//
+// Not covered: a close that registers after the process's end has read the
+// registrations is not reported, and the tally does not know of it; and a
+// close out of a signal's handler that interrupts a report in its own
+// thread does not come here at all, since the monitor takes it for its own
+// I/O.
+enum { TELEMETER_REPORT = 0, TELEMETER_SKIP = 1, TELEMETER_MISSED = 2 };
+TELEMETER_HIDDEN int telemeterReportBegin();
+TELEMETER_HIDDEN void telemeterReportEnd(int admitted, bool owed);
+
+// One direction of a close's report, the schema's FileAccess: the file's
+// name as the monitor has it as the path; the part after its last '/' as
+// the file's id where that is text and fits an id, else no id; the
+// monitor's two running totals for the name and direction; the size at the
+// close, 0 where it is not known; the time of the close as the last access.
+TELEMETER_HIDDEN void telemeterFileAccess(const std::string &name, bool is_read, uint64_t access_count,
+                                          uint64_t transferred_bytes, int64_t file_size_bytes, uint64_t closed_ns);
+
+// For the monitor's fork handler in the child: the lock is free, no close
+// is registered and nothing is owed, whatever a thread of the parent was
+// doing.
+TELEMETER_HIDDEN void telemeterForkChild();
+
 // The task's end, with the numbers of the monitor's task record, and then
 // the stream's tally, its last word. For Timer::~Timer(), where the numbers
-// are ready, once in a process: no other thread may be in an event call of
-// the library then, and in this patch only the start and the end are event
-// calls. Nothing where the library was not started. The two times in
+// are ready, once in a process. It says first that the end has begun, so
+// that no close is let in afterwards, and waits for the closes that are
+// registered, for 100 ms at most: so no event call is under way when the
+// tally is made. Where a close is still registered then, or a close was not
+// reported, it sends the end and no tally. Nothing where the library was
+// not started. The two times in
 // seconds are the timer's own sums; they are sent as whole nanoseconds, a
 // time that is negative or no number as 0 and one too large for the field
 // as its largest value, which the timer's sums can be after the clock was
