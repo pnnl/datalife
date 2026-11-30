@@ -16,10 +16,15 @@
 //                       trace file, none of the older statistics files and
 //                       no task record, whether the library could be started
 //                       or not and whether it found anything to send to.
-//                       Where the library was started the process sends its
-//                       start when the monitor is loaded, a file's accesses
-//                       at each close of a tracked file, and its end and
-//                       the stream's tally when the monitor is unloaded.
+//                       Where the library was started the process sends a
+//                       file's accesses at each close of a tracked file,
+//                       and its end and the stream's tally when the
+//                       monitor is unloaded. It sends nothing when the
+//                       monitor is loaded: the end carries the time of
+//                       the start. So a program that only passes control
+//                       on by exec, with no tracked file read or written
+//                       and closed, sends nothing and leaves no stream
+//                       without a tally.
 //   anything else       as 1: a mistyped value never brings the files back.
 //                       It is said in a line with the monitor's closing
 //                       lines, so under MONITOR_PRINT_STATS and not by a
@@ -40,9 +45,9 @@
 
 // Reads DATALIFE_TELEMETER and, where it chooses the client library, starts
 // it for this process with the identity the environment gives and the
-// observer kind of DataLife reporting through the library, and sends the
-// task's start. For monitorInit(), once, after the real calls are looked up
-// and before the hooks work.
+// observer kind of DataLife reporting through the library. No event is
+// sent. For monitorInit(), once, after the real calls are looked up and
+// before the hooks work.
 TELEMETER_HIDDEN void telemeterStart();
 
 // A close's report: the accesses of one tracked file, sent in the thread
@@ -104,10 +109,16 @@ TELEMETER_HIDDEN void telemeterForkChild();
 // seconds are the timer's own sums; they are sent as whole nanoseconds, a
 // time that is negative or no number as 0 and one too large for the field
 // as its largest value, which the timer's sums can be after the clock was
-// set back during a call. A forked child that ends this way sends its own
-// end and tally, in a stream of its own, and no start: the end carries the
-// time of the fork. A process that ends by _exit, by a signal or by exec
-// does not come here, and its stream stays without a tally.
+// set back during a call. The end carries the timer's start, the moment
+// the monitor was loaded into this program, which no event said before it:
+// after an exec that is the later program's. A forked child that ends this
+// way sends its own end and tally, in a stream of its own: its end carries
+// the time of the fork, but for a fork out of a signal's handler that
+// interrupted one of the monitor's locks, where the timer is not started
+// anew and the end carries the parent's start. A process that ends by
+// _exit, by a signal or by exec does not come here: where it had reported
+// a file, its stream stays without a tally, and where it had not, it has
+// sent nothing.
 TELEMETER_HIDDEN void telemeterTaskEnd(uint64_t started_ns, double io_time_s, uint64_t io_busy_time_ns,
                                        double compute_time_s, uint64_t io_calls);
 

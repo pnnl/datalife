@@ -176,9 +176,10 @@ void telemeterStart() {
         return;
     }
     started = true;
-    // The task's start. The sender is the task itself, so no host is named
-    // beside the one every event carries.
-    portus_telemeter_task_started(nullptr);
+    // No event is sent here. A process is first heard from at its first
+    // closed file or at its end, which carries the time of its start: a
+    // program that only passes control on by exec, as env, nice and a
+    // shell's exec do, then leaves no stream that never ends.
 }
 
 int telemeterReportBegin() {
