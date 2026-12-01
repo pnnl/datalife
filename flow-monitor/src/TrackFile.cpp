@@ -907,12 +907,32 @@ void TrackFile::close(int fd) {
     int64_t file_size_bytes = -1;
     int64_t file_alloc_bytes = -1;
     const char *file_size_source = "unavailable";
+#ifdef PORTUS_TELEMETER
+    // With the client library chosen: one question to the kernel gives the
+    // size and the file's id, asked here, before the report's lock and the
+    // lock of the counts are taken. The id is of what this object counts:
+    // its key, or the spelled name it was counted under where the open had
+    // no key.
+    std::string file_id, counted;
+    const bool asked = telemeterOn();
+    if (asked) {
+        {
+            std::lock_guard<SpinLock> stat_guard(trackFileStatLock());
+            counted = _name;
+        }
+        telemeterFileFacts(fd, counted, file_id, file_size_bytes, file_alloc_bytes, file_size_source);
+    }
+    if (!asked) {
+#endif
     struct stat st;
     if (fd >= 0 && ::fstat(fd, &st) == 0) {
         file_size_bytes = (int64_t)st.st_size;
         file_alloc_bytes = (int64_t)st.st_blocks * 512;
         file_size_source = "posix_fstat_at_close";
     }
+#ifdef PORTUS_TELEMETER
+    }
+#endif
     Timer::recordFileSize(filename, file_size_bytes, file_alloc_bytes, file_size_source);
 
 #ifdef PORTUS_TELEMETER
@@ -957,12 +977,20 @@ void TrackFile::close(int fd) {
         }
         // The sends, with the monitor's lock given back: every monitored read and write waits for it.
         report.owed = was_read || was_written;
+        if (report.admitted == TELEMETER_REPORT && report.owed && named != counted) {
+            // A rename of a file counted under its spelled name moved its
+            // counts to another name between the two looks: the id is that
+            // of the counts that were read.
+            int64_t size = -1, allocated = -1;
+            const char *source = "unavailable";
+            telemeterFileFacts(fd, named, file_id, size, allocated, source);
+        }
         if (report.admitted == TELEMETER_REPORT) {
             if (was_read) {
-                telemeterFileAccess(shown, /*is_read=*/true, read_count, read_bytes, file_size_bytes, closed_ns);
+                telemeterFileAccess(shown, file_id, /*is_read=*/true, read_count, read_bytes, file_size_bytes, closed_ns);
             }
             if (was_written) {
-                telemeterFileAccess(shown, /*is_read=*/false, write_count, write_bytes, file_size_bytes, closed_ns);
+                telemeterFileAccess(shown, file_id, /*is_read=*/false, write_count, write_bytes, file_size_bytes, closed_ns);
             }
         }
         return;

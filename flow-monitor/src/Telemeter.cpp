@@ -78,42 +78,6 @@ bool noClosePending() {
     return true;
 }
 
-// Whether the bytes are UTF-8 as a protobuf string must be: no overlong
-// form, no surrogate, nothing above U+10FFFF.
-bool isText(const unsigned char *bytes, size_t length) {
-    for (size_t i = 0; i < length;) {
-        const unsigned char lead = bytes[i];
-        size_t more;
-        uint32_t code, least;
-        if (lead < 0x80) {
-            ++i;
-            continue;
-        } else if ((lead & 0xE0) == 0xC0) {
-            more = 1, code = lead & 0x1F, least = 0x80;
-        } else if ((lead & 0xF0) == 0xE0) {
-            more = 2, code = lead & 0x0F, least = 0x800;
-        } else if ((lead & 0xF8) == 0xF0) {
-            more = 3, code = lead & 0x07, least = 0x10000;
-        } else {
-            return false;
-        }
-        if (length - i <= more) {
-            return false;
-        }
-        for (size_t k = 1; k <= more; ++k) {
-            if ((bytes[i + k] & 0xC0) != 0x80) {
-                return false;
-            }
-            code = (code << 6) | (bytes[i + k] & 0x3F);
-        }
-        if (code < least || code > 0x10FFFF || (code >= 0xD800 && code <= 0xDFFF)) {
-            return false;
-        }
-        i += more + 1;
-    }
-    return true;
-}
-
 // Seconds as whole nanoseconds, never out of the field's range: a
 // conversion of a number that does not fit would be undefined.
 uint64_t nanoseconds(double seconds) {
@@ -212,22 +176,51 @@ void telemeterReportEnd(int admitted, bool owed) {
     pending.fetch_sub(1);
 }
 
-void telemeterFileAccess(const std::string &name, bool is_read, uint64_t access_count,
-                         uint64_t transferred_bytes, int64_t file_size_bytes, uint64_t closed_ns) {
-    const size_t slash = name.find_last_of('/');
-    const char *base = name.c_str() + (slash == std::string::npos ? 0 : slash + 1);
-    const size_t base_length = name.size() - (size_t)(base - name.c_str());
-    char id[PORTUS_TELEMETER_MAX_ID_BYTES + 1] = "";
-    if (base_length <= PORTUS_TELEMETER_MAX_ID_BYTES && isText((const unsigned char *)base, base_length)) {
-        memcpy(id, base, base_length);
-        id[base_length] = '\0';
-    } // else no id: the server knows the file by its path
+void telemeterFileFacts(int fd, const std::string &counted, std::string &file_id,
+                        int64_t &size_bytes, int64_t &allocated_bytes, const char *&source) {
+    struct portus_telemeter_counted how;
+    memset(&how, 0, sizeof how);
+    unsigned major = 0, minor = 0, nanoseconds = 0;
+    unsigned long long inode = 0;
+    long long seconds = 0;
+    int read = 0;
+    if (!counted.empty() && counted[0] == '\0') {
+        // A key, as fileKey() below writes it, after its zero byte.
+        read = sscanf(counted.c_str() + 1, "%u:%u:%llu:%lld.%u", &major, &minor, &inode, &seconds, &nanoseconds);
+    }
+    if (read == 3 || read == 5) {
+        how.by = PORTUS_TELEMETER_COUNTED_BY_FILE;
+        how.device_major = major;
+        how.device_minor = minor;
+        how.inode = inode;
+        how.has_birth = read == 5;
+        how.birth_seconds = seconds;
+        how.birth_nanoseconds = nanoseconds;
+    } else {
+        how.by = PORTUS_TELEMETER_COUNTED_BY_NAME;
+        how.name = counted.data();
+        how.name_length = counted.size() < PORTUS_TELEMETER_MAX_PATH_BYTES ? counted.size() : PORTUS_TELEMETER_MAX_PATH_BYTES;
+    }
+    struct portus_telemeter_file_facts facts;
+    if (portus_telemeter_file_facts(fd, &how, &facts) != PORTUS_TELEMETER_OK) {
+        file_id.clear();
+        return;
+    }
+    file_id = facts.file_id;
+    if (facts.has_size) {
+        size_bytes = (int64_t)facts.size_bytes;
+        allocated_bytes = (int64_t)facts.allocated_bytes;
+        source = facts.size_source == PORTUS_TELEMETER_SIZE_STATX ? "statx_at_close" : "posix_fstat_at_close";
+    }
+}
 
+void telemeterFileAccess(const std::string &name, const std::string &file_id, bool is_read, uint64_t access_count,
+                         uint64_t transferred_bytes, int64_t file_size_bytes, uint64_t closed_ns) {
     struct portus_telemeter_access access;
     memset(&access, 0, sizeof access);
     access.path = name.data();
     access.path_length = name.size();
-    access.file_id = id;
+    access.file_id = file_id.c_str(); // "" is no id: the server knows the file by its path
     access.direction = is_read ? PORTUS_TELEMETER_READ : PORTUS_TELEMETER_WRITE;
     access.access_count = access_count;
     access.transferred_bytes = transferred_bytes;
@@ -346,12 +339,28 @@ void telemeterClosingLine() {
         struct portus_telemeter_counters counters;
         memset(&counters, 0, sizeof counters);
         portus_telemeter_counters(&counters);
+        // What became of the file of trusted mounts, which the closes'
+        // file ids depend on: never needed, not given, not readable, empty,
+        // or read, with its lines and the lines it skipped.
+        int lines = 0, bad = 0;
+        char mounts[48];
+        switch (portus_telemeter_mounts_state(&lines, &bad)) {
+        case PORTUS_TELEMETER_MOUNTS_UNSET: snprintf(mounts, sizeof mounts, "unset"); break;
+        case PORTUS_TELEMETER_MOUNTS_UNREADABLE: snprintf(mounts, sizeof mounts, "unreadable"); break;
+        case PORTUS_TELEMETER_MOUNTS_EMPTY: snprintf(mounts, sizeof mounts, "empty"); break;
+        case PORTUS_TELEMETER_MOUNTS_READ: snprintf(mounts, sizeof mounts, "read:%d", lines); break;
+        default: snprintf(mounts, sizeof mounts, "not-read"); break;
+        }
+        if (bad != 0) {
+            const size_t used = strlen(mounts);
+            snprintf(mounts + used, sizeof mounts - used, ",bad:%d", bad);
+        }
         length += snprintf(line + length, sizeof line - length,
-                           "[MONITOR] telemeter: pid %ld started transport %s sent %llu dropped %llu refused %llu outside %llu tally %s\n",
+                           "[MONITOR] telemeter: pid %ld started transport %s sent %llu dropped %llu refused %llu outside %llu tally %s mounts %s\n",
                            pid, transportName(counters.transport),
                            (unsigned long long)counters.events_sent, (unsigned long long)counters.events_dropped,
                            (unsigned long long)counters.events_refused, (unsigned long long)counters.calls_outside,
-                           counters.tally_sent ? "sent" : "not sent");
+                           counters.tally_sent ? "sent" : "not sent", mounts);
     }
     if (length > (int)sizeof line - 1) {
         length = (int)sizeof line - 1; // snprintf says what it would have written

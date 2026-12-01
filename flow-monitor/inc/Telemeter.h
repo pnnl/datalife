@@ -85,13 +85,25 @@ enum { TELEMETER_REPORT = 0, TELEMETER_SKIP = 1, TELEMETER_MISSED = 2 };
 TELEMETER_HIDDEN int telemeterReportBegin();
 TELEMETER_HIDDEN void telemeterReportEnd(int admitted, bool owed);
 
+// What a close asks of the kernel about the file open at fd, through the
+// client library's portus_telemeter_file_facts, once: the file's id, its
+// size and its allocated bytes, -1 where not had, and which question gave
+// them, for the timer's record. counted is what the monitor counts the file
+// under: its key from telemeterFileKey(), or the spelled name where the
+// open had none; the library makes the id of that set of counts, and never
+// one file's id for a set counted by its name. The id is "" where none
+// could be made.
+TELEMETER_HIDDEN void telemeterFileFacts(int fd, const std::string &counted, std::string &file_id,
+                                         int64_t &size_bytes, int64_t &allocated_bytes, const char *&source);
+
 // One direction of a close's report, the schema's FileAccess: the file's
-// name as the monitor has it as the path; the part after its last '/' as
-// the file's id where that is text and fits an id, else no id; the
+// name as the monitor has it as the path; file_id, from
+// telemeterFileFacts(), as the file's id, none where it is ""; the
 // monitor's two running totals for the name and direction; the size at the
 // close, 0 where it is not known; the time of the close as the last access.
-TELEMETER_HIDDEN void telemeterFileAccess(const std::string &name, bool is_read, uint64_t access_count,
-                                          uint64_t transferred_bytes, int64_t file_size_bytes, uint64_t closed_ns);
+TELEMETER_HIDDEN void telemeterFileAccess(const std::string &name, const std::string &file_id, bool is_read,
+                                          uint64_t access_count, uint64_t transferred_bytes, int64_t file_size_bytes,
+                                          uint64_t closed_ns);
 
 // For the monitor's fork handler in the child: the lock is free, no close
 // is registered and nothing is owed, whatever a thread of the parent was
