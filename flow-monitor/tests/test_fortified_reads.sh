@@ -78,7 +78,11 @@ int main(int argc, char **argv) {
 }
 EOF
 
-cc -Wall -Wextra -Werror -O2 -D_FORTIFY_SOURCE=3 "$test_root/fortified_reads.c" -o "$test_root/fortified_reads"
+fortify_level=3
+if ! cc -Werror -O2 -D_FORTIFY_SOURCE=3 -E -x c -include features.h /dev/null >/dev/null 2>&1; then
+    fortify_level=2
+fi
+cc -Wall -Wextra -Werror -O2 -D_FORTIFY_SOURCE="$fortify_level" "$test_root/fortified_reads.c" -o "$test_root/fortified_reads"
 
 # The program must really use the checked variants, or the test proves nothing.
 imports=$(nm -D --undefined-only "$test_root/fortified_reads" | awk '{print $2}' | sed 's/@.*//')
