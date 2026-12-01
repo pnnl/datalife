@@ -21,6 +21,9 @@
 #include "Timer.h"
 #include "UnixIO.h"
 #include "MonitorPathPolicy.h"
+#ifdef PORTUS_TELEMETER
+#include "Telemeter.h"
+#endif
 
 //#define TIMEON(...) __VA_ARGS__
 #define TIMEON(...)
@@ -78,7 +81,20 @@ uint32_t FilePositions::add() {
     return index;
 }
 
+#ifdef PORTUS_TELEMETER
+// What addNewMonitorFile() learnt of a descriptor from the kernel already, so
+// that the constructor does not ask a second time: on some file systems one
+// question costs a third of a millisecond.
+static thread_local int knownFd = -1;
+static thread_local bool knownRegular = false;
+#endif
+
 static bool isRegularFile(int fd) {
+#ifdef PORTUS_TELEMETER
+    if (fd >= 0 && fd == knownFd) {
+        return knownRegular;
+    }
+#endif
     struct stat st;
     return fd >= 0 && fstat(fd, &st) == 0 && S_ISREG(st.st_mode);
 }
@@ -101,7 +117,13 @@ MonitorFile::MonitorFile(MonitorFile::Type type, std::string name, std::string m
 
 #ifdef TRACKFILECHANGES
 
+#ifdef PORTUS_TELEMETER
+    // A key is no name (telemeterFileKey() in Telemeter.h): the constructor of
+    // a file counted under one matches the name the file is shown under.
+    bool matched = (name.empty() || name[0] != '\0') && matchesPatterns(name);
+#else
     bool matched = matchesPatterns(name);
+#endif
 
 
     if (matched) {
@@ -316,6 +338,11 @@ bool MonitorFile::traced() {
             return true;
         }
         current = _name;
+#ifdef PORTUS_TELEMETER
+        if (!current.empty() && current[0] == '\0') {
+            return false; // counted under a key: _traced says it all
+        }
+#endif
     }
     return matchesPatterns(current);
 }
@@ -440,6 +467,29 @@ MonitorFile *MonitorFile::addNewMonitorFile(MonitorFile::Type type, std::string 
     } else */ 
      
     if (type == MonitorFile::TrackLocal) {
+#ifdef PORTUS_TELEMETER
+        // With the client library chosen the file is counted under its own key,
+        // found before its object is: so the object and every count are the
+        // file's, whatever name it was opened under.
+        std::string key;
+        bool regular = false, created = false;
+        if (telemeterOn() && fd >= 0 && telemeterFileKey(fd, key, regular)) {
+            knownFd = fd;
+            knownRegular = regular;
+            MonitorFile *found = Trackable<std::string, MonitorFile *>::AddTrackable(
+                key, [=]() -> MonitorFile * {
+                    MonitorFile *temp = new TrackFile(key, fileName, fd, open);
+                    if (open && temp && temp->active() == 0) {
+                        delete temp;
+                        return NULL;
+                    }
+                    return temp;
+                },
+                [=](MonitorFile *file) -> void { static_cast<TrackFile *>(file)->showAs(fileName); }, created);
+            knownFd = -1;
+            return found;
+        }
+#endif
       DPRINTF("Trackfile going to be added to the Trackable \n");
         return Trackable<std::string, MonitorFile *>::AddTrackable(
             fileName, [=]() -> MonitorFile * {
@@ -483,3 +533,9 @@ bool MonitorFile::renameMonitorFile(const std::string &from, const std::string &
 MonitorFile *MonitorFile::lookUpMonitorFile(std::string fileName) {
     return Trackable<std::string, MonitorFile *>::LookupTrackable(fileName);
 }
+
+#ifdef PORTUS_TELEMETER
+bool MonitorFile::useMonitorFile(const std::string &key, const std::function<void(MonitorFile *)> &use) {
+    return Trackable<std::string, MonitorFile *>::UseTrackable(key, use);
+}
+#endif

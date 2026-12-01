@@ -141,6 +141,41 @@ TrackFile::TrackFile(std::string name, int fd, bool openFile) :
   _active.store(true);
 }
 
+#ifdef PORTUS_TELEMETER
+TrackFile::TrackFile(std::string key, std::string shown, int fd, bool openFile) :
+  MonitorFile(MonitorFile::Type::TrackLocal, key, key, fd),
+  _fileSize(0),
+  _numBlks(0),
+  _filename(shown),
+  total_time_spent_read(0),
+  total_time_spent_write(0)
+{
+  (void)openFile;
+  // Reported as a file opened under shown is: the key is no name, and
+  // traced() asks _traced alone for this object. What the base constructor
+  // reads for a name the patterns match (it is built with TRACKFILECHANGES),
+  // read under shown: a [server] entry's file= then decides, as it does for
+  // traced() without the option. The key is kept: file= names no file this
+  // object counts.
+  if (matchesPatterns(shown)) {
+    _name = shown;
+    readMetaInfo();
+    _traced = matchesPatterns(_name);
+    _name = key;
+  }
+  _blkSize = Config::blockSizeForStat;
+  open();
+  _active.store(true);
+}
+
+void TrackFile::showAs(const std::string &shown) {
+  const bool matched = matchesPatterns(shown);
+  std::lock_guard<SpinLock> stat_guard(trackFileStatLock());
+  _traced = _traced || matched;
+  _filename = shown;
+}
+#endif
+
 TrackFile::~TrackFile() {
     *this << "Destroying file " << _metaName << std::endl;
     // close();
@@ -810,6 +845,41 @@ bool trackFileRenamed(const std::string &from, const std::string &to) {
     return true;
 }
 
+#ifdef PORTUS_TELEMETER
+// The file now under path, asked of the kernel, is shown under path: the
+// object counted under its key, if it has one open.
+static bool showRenamed(int dir, const std::string &path) {
+    std::string key;
+    if (!telemeterPathKey(dir, path.c_str(), key)) {
+        return false;
+    }
+    bool shown = false;
+    MonitorFile::useMonitorFile(key, [&](MonitorFile *file) {
+        if (file->type() == MonitorFile::TrackLocal) {
+            static_cast<TrackFile *>(file)->showAs(path);
+            shown = true;
+        }
+    });
+    return shown;
+}
+
+bool trackFileRenamedAt(int fromDir, const std::string &from, int toDir, const std::string &to, bool exchange) {
+    bool shown = false;
+    if (telemeterOn() && (from != to || fromDir != toDir) && !isMonitorInternalIO()) {
+        ScopedMonitorInternalIO internal_io;
+        shown = showRenamed(toDir, to);
+        if (exchange) {
+            shown = showRenamed(fromDir, from) || shown;
+        }
+    }
+    if (exchange) {
+        return false; // two files that swap names keep their records: the swap is only noted
+    }
+    // A file counted under its spelled name moves as without the option.
+    return trackFileRenamed(from, to) || shown;
+}
+#endif
+
 void TrackFile::close(int fd) {
     if (isMonitorInternalIO()) {
         return;
@@ -817,7 +887,15 @@ void TrackFile::close(int fd) {
     ScopedMonitorInternalIO internal_io;
 
     // The file's name now: a rename on another thread changes it.
+#ifdef PORTUS_TELEMETER
+    // With the client library chosen the key is no name: the name shown is.
+    const std::string filename = telemeterOn() ? [this] {
+        std::lock_guard<SpinLock> stat_guard(trackFileStatLock());
+        return _filename;
+    }() : name();
+#else
     const std::string filename = name();
+#endif
     DPRINTF("Calling TrackFile close: %s\n", filename.c_str());
 
     auto pid = std::to_string(getpid());
@@ -850,12 +928,13 @@ void TrackFile::close(int fd) {
             ~Report() { telemeterReportEnd(admitted, owed); }
         } report;
         const uint64_t closed_ns = Timer::epochNs(); // after the lock: the reports' times are in the reports' order
-        std::string named;
+        std::string named, shown;
         bool was_read = false, was_written = false;
         uint64_t read_count = 0, read_bytes = 0, write_count = 0, write_bytes = 0;
         {
             std::lock_guard<SpinLock> stat_guard(trackFileStatLock());
             named = _name; // under the lock; name() would take it a second time
+            shown = _filename; // the spelling of the file's latest open, or its name since a rename
             auto read_order = trace_read_blk_order.find(named);
             if (read_order != trace_read_blk_order.end() && !read_order->second.empty()) {
                 was_read = true;
@@ -880,10 +959,10 @@ void TrackFile::close(int fd) {
         report.owed = was_read || was_written;
         if (report.admitted == TELEMETER_REPORT) {
             if (was_read) {
-                telemeterFileAccess(named, /*is_read=*/true, read_count, read_bytes, file_size_bytes, closed_ns);
+                telemeterFileAccess(shown, /*is_read=*/true, read_count, read_bytes, file_size_bytes, closed_ns);
             }
             if (was_written) {
-                telemeterFileAccess(named, /*is_read=*/false, write_count, write_bytes, file_size_bytes, closed_ns);
+                telemeterFileAccess(shown, /*is_read=*/false, write_count, write_bytes, file_size_bytes, closed_ns);
             }
         }
         return;

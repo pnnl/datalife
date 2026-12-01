@@ -81,6 +81,12 @@ class MonitorFile : public Loggable, public Trackable<std::string, MonitorFile *
     static bool removeMonitorFile(std::string fileName);
     static bool removeMonitorFile(MonitorFile *file);
     static MonitorFile *lookUpMonitorFile(std::string fileName);
+#ifdef PORTUS_TELEMETER
+    // Calls use on the file registered under key while no close can remove it.
+    // False where there is none.
+    __attribute__((visibility("hidden"))) static bool useMonitorFile(const std::string &key,
+                                                                     const std::function<void(MonitorFile *)> &use);
+#endif
     // After a rename of `from` to `to`: a file open under `from` goes by `to` from
     // now on, unless one is open under `to` as well. Returns whether it does;
     // open says whether a file was open under `from`.

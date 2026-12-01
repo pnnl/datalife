@@ -348,7 +348,14 @@ int trackFileOpen(std::string name, std::string metaName, MonitorFile::Type type
 
 
   auto fd = (*unixopen64)(name.c_str(), flags, mode);
+#ifdef PORTUS_TELEMETER
+  // The descriptor 0 is a file's like any other: a program that closed its
+  // standard input gets it from its next open. Tracked with the client
+  // library chosen; the monitor's files keep their older rule.
+  if (fd > 0 || (fd == 0 && telemeterOn())) {
+#else
   if (fd > 0) {
+#endif
 
     MonitorFile *file = MonitorFile::addNewMonitorFile(type, name, name, fd, true);
     if (file) {
@@ -515,7 +522,11 @@ int trackFileOpenat(std::string name, std::string metaName, MonitorFile::Type ty
 		    int dirfd, const char *pathname, int flags, int mode) {
   DPRINTF("Lib.cpp: trackfileOpenat: %s %s %u\n", name.c_str(), metaName.c_str(), type);
   auto fd = (*unixopenat)(dirfd, name.c_str(), flags, mode);
+#ifdef PORTUS_TELEMETER
+  if (fd > 0 || (fd == 0 && telemeterOn())) { // as in trackFileOpen()
+#else
   if (fd > 0) {  
+#endif
     MonitorFile *file = MonitorFile::addNewMonitorFile(type, name, name, fd, true);
     if (file) {
       MonitorFileDescriptor::addMonitorFileDescriptor(fd, file, file->newFilePosIndex());
@@ -662,7 +673,13 @@ void exit_group(int status) {
 
 // After a rename succeeded. Names are compared as the program spells them, like
 // everywhere else: a file opened as "tmp/x" is not found as "./tmp/x".
+#ifdef PORTUS_TELEMETER
+// With the option, the directories the names are relative to, as in renameat().
+static void followRename(const char *oldpath, const char *newpath, bool exchange, int olddirfd = AT_FDCWD,
+                         int newdirfd = AT_FDCWD) {
+#else
 static void followRename(const char *oldpath, const char *newpath, bool exchange) {
+#endif
     if (!init || isMonitorInternalIO() || !oldpath || !newpath) {
         return;
     }
@@ -670,11 +687,22 @@ static void followRename(const char *oldpath, const char *newpath, bool exchange
     const std::string from(oldpath);
     const std::string to(newpath);
     if (from == to) {
+#ifdef PORTUS_TELEMETER
+        if (olddirfd != newdirfd) {
+            // One spelling in two directories: a file may have moved, and is
+            // shown under that spelling.
+            trackFileRenamedAt(olddirfd, from, newdirfd, to, exchange);
+        }
+#endif
         errno = saved_errno;
         return;
     }
     // Two files that swap names keep their records: the swap is only noted.
+#ifdef PORTUS_TELEMETER
+    bool followed = trackFileRenamedAt(olddirfd, from, newdirfd, to, exchange);
+#else
     bool followed = !exchange && trackFileRenamed(from, to);
+#endif
     if (followed) {
         // mmap() finds the file of a descriptor by its name.
         std::lock_guard<CountedMutex> lock(fdToFileMapMutex);
@@ -705,7 +733,11 @@ int renameat(int olddirfd, const char *oldpath, int newdirfd, const char *newpat
     unixrenameat_t real = unixrenameat ? unixrenameat : (unixrenameat_t)dlsym(RTLD_NEXT, "renameat");
     int ret = (*real)(olddirfd, oldpath, newdirfd, newpath);
     if (ret == 0) {
+#ifdef PORTUS_TELEMETER
+        followRename(oldpath, newpath, false, olddirfd, newdirfd);
+#else
         followRename(oldpath, newpath, false);
+#endif
     }
     return ret;
 }
@@ -725,7 +757,11 @@ int renameat2(int olddirfd, const char *oldpath, int newdirfd, const char *newpa
 #else
         const bool exchange = (flags & 2) != 0;
 #endif
+#ifdef PORTUS_TELEMETER
+        followRename(oldpath, newpath, exchange, olddirfd, newdirfd);
+#else
         followRename(oldpath, newpath, exchange);
+#endif
     }
     return ret;
 }
@@ -1650,6 +1686,24 @@ void *mmap(void *addr, size_t length, int prot, int flags, int fd, off_t offset)
         return result; // as in close()
     }
 
+#ifdef PORTUS_TELEMETER
+    if (telemeterOn()) {
+        // The file is registered under its key, not under the name in
+        // fdToFileMap: found by its descriptor.
+        MonitorFile *file = NULL;
+        unsigned int index = 0;
+        if (result != MAP_FAILED && fd >= 0 && MonitorFileDescriptor::lookupMonitorFileDescriptor(fd, file, index) &&
+            file) {
+            if (prot & PROT_READ) {
+                monitorMmapRead(file, result, length, offset);
+            }
+            if (prot & PROT_WRITE) {
+                monitorMmapWrite(file, result, length, offset);
+            }
+        }
+        return result;
+    }
+#endif
     // Look up file path from fd
     std::lock_guard<CountedMutex> lock(fdToFileMapMutex);
     auto it = fdToFileMap.find(fd);

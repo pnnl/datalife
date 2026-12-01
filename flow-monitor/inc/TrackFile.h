@@ -40,10 +40,32 @@ void trackFileForkChildReset();
 // under `from`, or if a monitored file is open under `to`: the two then keep
 // their records.
 bool trackFileRenamed(const std::string &from, const std::string &to);
+#ifdef PORTUS_TELEMETER
+// As trackFileRenamed(), for a rename by renameat() or renameat2() from
+// fromDir and to toDir, swapping the two names where exchange is set. With
+// the client library chosen, the file found under `to` afterwards, and under
+// `from` after a swap, is shown under that name from now on; its counts stay
+// under its key. A file counted under its spelled name, where the kernel did
+// not answer at its open, is followed as trackFileRenamed() follows it.
+__attribute__((visibility("hidden"))) bool trackFileRenamedAt(int fromDir, const std::string &from, int toDir,
+                                                              const std::string &to, bool exchange);
+#endif
 
 class TrackFile : public MonitorFile {
 public:
   TrackFile(std::string name, int fd, bool openFile = true);
+#ifdef PORTUS_TELEMETER
+  // With the client library chosen: the file is counted under key, its own
+  // (telemeterFileKey() in Telemeter.h), and shown, sent as its path, under
+  // shown, the spelling of its latest open. Hidden, as the patch's other
+  // functions: the library shows the names it shows without the option.
+  __attribute__((visibility("hidden"))) TrackFile(std::string key, std::string shown, int fd, bool openFile);
+  // The name the file is shown under from now on: that of a later open of it
+  // under another spelling, or its name after a rename. A file once shown
+  // under a name the patterns match is reported, renamed or not, as traced()
+  // and renameTo() have it without the option. Takes trackFileStatLock().
+  __attribute__((visibility("hidden"))) void showAs(const std::string &shown);
+#endif
   ~TrackFile();
 
   void open();

@@ -4,7 +4,11 @@
 #include "Telemeter.h"
 
 #include <atomic>
+#include <cerrno>
+#include <cinttypes>
 #include <cstdio>
+#include <fcntl.h>
+#include <sys/stat.h>
 #include <cstdlib>
 #include <cstring>
 #include <time.h>
@@ -271,6 +275,46 @@ void telemeterTaskEnd(uint64_t started_ns, double io_time_s, uint64_t io_busy_ti
 
 bool telemeterOn() {
     return on;
+}
+
+// The key of what statx(dirfd, path, flags) names: telemeterFileKey() and
+// telemeterPathKey() in Telemeter.h.
+static bool fileKey(int dirfd, const char *path, int flags, std::string &key, bool &regular) {
+#ifdef STATX_BTIME
+    const int saved = errno; // the program's errno is the program's
+    struct statx answer;
+    const int status = statx(dirfd, path, flags, STATX_TYPE | STATX_INO | STATX_BTIME, &answer);
+    errno = saved;
+    if (status != 0 || (answer.stx_mask & (STATX_TYPE | STATX_INO)) != (STATX_TYPE | STATX_INO)) {
+        return false;
+    }
+    char text[96];
+    int length = snprintf(text, sizeof text, "%" PRIu32 ":%" PRIu32 ":%" PRIu64, answer.stx_dev_major,
+                          answer.stx_dev_minor, (uint64_t)answer.stx_ino);
+    if (length > 0 && (answer.stx_mask & STATX_BTIME) && (size_t)length < sizeof text) {
+        length += snprintf(text + length, sizeof text - (size_t)length, ":%" PRId64 ".%09" PRIu32,
+                           (int64_t)answer.stx_btime.tv_sec, answer.stx_btime.tv_nsec);
+    }
+    if (length <= 0 || (size_t)length >= sizeof text) {
+        return false;
+    }
+    key.assign(1, '\0');
+    key.append(text, (size_t)length);
+    regular = S_ISREG(answer.stx_mode);
+    return true;
+#else
+    (void)dirfd, (void)path, (void)flags, (void)key, (void)regular;
+    return false; // a C library without statx: counted under the spelled name
+#endif
+}
+
+bool telemeterFileKey(int fd, std::string &key, bool &regular) {
+    return fileKey(fd, "", AT_EMPTY_PATH, key, regular);
+}
+
+bool telemeterPathKey(int dirfd, const char *path, std::string &key) {
+    bool regular = false;
+    return path && *path && fileKey(dirfd, path, AT_SYMLINK_NOFOLLOW, key, regular);
 }
 
 bool telemeterHolds(int fd) {

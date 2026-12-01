@@ -140,6 +140,21 @@ class Trackable {
         return ret;
     }
 
+#ifdef PORTUS_TELEMETER
+    // Calls use on the value under k while the registry is locked for reading,
+    // so that no removal frees it meanwhile. False where there is none.
+    static bool UseTrackable(const Key &k, const std::function<void(Value)> &use) {
+        _activeMutex.readerLock();
+        auto it = _active.find(k);
+        const bool found = it != _active.end();
+        if (found) {
+            use(it->second);
+        }
+        _activeMutex.readerUnlock();
+        return found;
+    }
+#endif
+
     static void RemoveAllTrackable() {
         ScopedMonitorInternalIO internal_io;
         _activeMutex.writerLock();

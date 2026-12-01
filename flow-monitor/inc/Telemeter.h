@@ -126,6 +126,24 @@ TELEMETER_HIDDEN void telemeterTaskEnd(uint64_t started_ns, double io_time_s, ui
 // writes no report file. False until telemeterStart() has run.
 TELEMETER_HIDDEN bool telemeterOn();
 
+// The key a tracked file is counted under while the client library is
+// chosen: the file's own, from the kernel's answer about the open
+// descriptor, and not the name the program spelled. Its device, its inode
+// number and, where the kernel gives one, its time of birth, after a zero
+// byte, which no name given to open() can hold, so that no spelled name is
+// ever such a key. One file under two spellings has one key; two files
+// under one spelling have two; a file whose inode number the kernel gave
+// again has a key of its own where there is a time of birth to tell the two
+// apart. Returns false, and leaves key as it was, where the kernel does not
+// answer: the file is then counted under its spelled name, as before.
+// regular says whether the descriptor is a regular file.
+TELEMETER_HIDDEN bool telemeterFileKey(int fd, std::string &key, bool &regular);
+
+// The same key for what path names now, relative to dirfd as in openat(),
+// the last component itself where it is a symbolic link. After a rename it
+// says which file the rename moved.
+TELEMETER_HIDDEN bool telemeterPathKey(int dirfd, const char *path, std::string &key);
+
 // Whether fd is a descriptor the client library holds. It holds them until
 // the process ends, so the program's close() of one is answered as for a
 // descriptor that is not open.
