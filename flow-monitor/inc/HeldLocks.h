@@ -44,6 +44,15 @@ class CountedMutex {
         heldLockRelease();
     }
 
+    bool try_lock() {
+        heldLockAcquire();
+        if (_mutex.try_lock()) {
+            return true;
+        }
+        heldLockRelease();
+        return false;
+    }
+
   private:
     std::mutex _mutex;
 };

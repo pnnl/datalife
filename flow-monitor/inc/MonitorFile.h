@@ -126,9 +126,12 @@ class MonitorFile : public Loggable, public Trackable<std::string, MonitorFile *
     std::string _metaName;
     bool _traced; // matched a pattern under a name it no longer has
 
-    // Guards adding a position. Held by no thread that waits for another
-    // DataLife lock, and counted, so that the fork prepare handler does not wait
-    // for it when a signal handler forks inside newFilePosIndex().
+    // Guards adding a position. The fork prepare handler takes it for every
+    // file, so a thread that adds a position has it only for an update in
+    // memory: it takes no other DataLife lock meanwhile, and the program's
+    // signal handlers, except those of the six fault signals (SIGSEGV and the
+    // like), do not run on it (see newFilePosIndex()). Counted, like the other
+    // locks the prepare handler takes.
     CountedMutex _fpMutex;
     FilePositions _filePos;
     FilePositions _streamRecorded; // for each position, streamRecorded() + 1

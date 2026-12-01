@@ -95,8 +95,11 @@ public:
 // in-memory update, so fork() waits briefly and the child gets them unlocked,
 // with the maps they guard intact. Last come the position locks of the files in
 // the registry (MonitorFile::newFilePosIndex()): a thread takes one with no
-// other DataLife lock held, after it has left the registry, so nothing else
-// keeps it out while fork() runs. vLock and the per-stream locks are held
+// other DataLife lock held, after it has left the registry, and with the
+// program's signal handlers (except those of the fault signals) kept off it, so
+// it has the lock only for an update in memory. (A new file's first position
+// is added inside the registry, before another thread can see the file.)
+// vLock and the per-stream locks are held
 // across the real I/O call, which can take long, so fork() does not wait for
 // them; the child resets them instead.
 //

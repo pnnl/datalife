@@ -1,5 +1,7 @@
 #include <atomic>
+#include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <fstream>
 #include <iostream>
 #include <signal.h>
@@ -7,6 +9,7 @@
 #include <string.h>
 #include <string>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 #include <fnmatch.h>
 
@@ -347,19 +350,78 @@ bool MonitorFile::regularFile() {
     return _regularFile;
 }
 
+namespace {
+// Keeps the program's signal handlers off this thread for as long as it exists.
+// Not those of the six fault signals (SIGSEGV and the like), whether a fault
+// raised one or it was sent: blocked, a fault in the thread's own code would
+// end the program at once, past its handler.
+class SignalsBlocked {
+  public:
+    SignalsBlocked() {
+        sigset_t set;
+        sigfillset(&set);
+        for (int fault : {SIGSEGV, SIGBUS, SIGFPE, SIGILL, SIGTRAP, SIGSYS}) {
+            sigdelset(&set, fault);
+        }
+        _blocked = pthread_sigmask(SIG_BLOCK, &set, &_before) == 0;
+    }
+    ~SignalsBlocked() {
+        if (_blocked) {
+            pthread_sigmask(SIG_SETMASK, &_before, NULL);
+        }
+    }
+    SignalsBlocked(const SignalsBlocked &) = delete;
+    SignalsBlocked &operator=(const SignalsBlocked &) = delete;
+
+  private:
+    sigset_t _before;
+    bool _blocked;
+};
+} // namespace
+
 uint32_t MonitorFile::newFilePosIndex() {
-    uint32_t ret;
     // The fork prepare handler waits for this lock with the registry and fd map
-    // locks held. What this thread does while it has the lock must therefore
-    // not wait for one of those: the I/O of a signal handler that interrupts it
-    // here, or an allocator's mmap(), counts as the library's own and takes none.
-    ScopedMonitorInternalIO internal_io;
-    std::unique_lock<CountedMutex> lock(_fpMutex);
-    ret = _filePos.add();
-    _streamRecorded.add();
-    _eof.push_back(false);
-    lock.unlock();
-    return ret;
+    // locks held, and has it for as long as the fork takes. So:
+    //  - while a thread has the lock, the program's signal handlers do not run
+    //    on it, except those of the six fault signals (see SignalsBlocked).
+    //    One that blocked (on a full pipe, say) would keep fork() waiting, and
+    //    with it every thread that needs a registry, among them the one the
+    //    handler waits for;
+    //  - a thread does not wait for the lock with its signals blocked. It
+    //    tries, and lets signals in between two tries;
+    //  - for the whole call, what the thread does counts as the library's own
+    //    I/O and waits for no registry: an allocator's mmap() in the update,
+    //    and the I/O of a signal handler between tries or when the mask is
+    //    given back, which a fork may be waiting for.
+    ScopedMonitorInternalIO own_io;
+    for (unsigned int tries = 0;; tries++) {
+        {
+            SignalsBlocked no_handlers;
+            std::unique_lock<CountedMutex> lock(_fpMutex, std::try_to_lock);
+            if (lock.owns_lock()) {
+                uint32_t ret = _filePos.add();
+                _streamRecorded.add();
+                _eof.push_back(false);
+                return ret;
+            }
+        }
+        // Taken: by another thread that opens the file, or by a fork(). Soon a
+        // pause instead of a yield, which lets a thread of lower priority that
+        // has the lock run. The pause is no cancellation point: the caller has
+        // opened a descriptor or stream that cancellation here would leak. Nor
+        // does it leave its errno to the caller.
+        if (tries < 64) {
+            std::this_thread::yield();
+        } else {
+            int cancel_state;
+            int saved_errno = errno;
+            pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancel_state);
+            struct timespec pause = {0, 100000};
+            nanosleep(&pause, NULL);
+            pthread_setcancelstate(cancel_state, NULL);
+            errno = saved_errno;
+        }
+    }
 }
 
 void MonitorFile::lockFilePositionsForFork() {
