@@ -1,5 +1,7 @@
 #include <atomic>
+#include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <fstream>
 #include <iostream>
 #include <signal.h>
@@ -7,6 +9,7 @@
 #include <string.h>
 #include <string>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 #include <fnmatch.h>
 
@@ -130,29 +133,35 @@ bool MonitorFile::readMetaInfo() {
     MYDPRINTF("Trying to read meta info for file %s\n", _name.c_str());
     TIMEON(uint64_t t1 = Timer::getCurrentTime());
     auto start = Timer::getCurrentTime();
-    unixread_t unixRead = (unixread_t)dlsym(RTLD_NEXT, "read");
-    unixlseek_t unixlseek = (unixlseek_t)dlsym(RTLD_NEXT, "lseek");
-   
+    pread_t unixPread = (pread_t)dlsym(RTLD_NEXT, "pread");
+
     if (_fd < 0) {
         log(this) << "ERROR: Failed to open local metafile " << _metaName.c_str() << " : " << strerror(errno) << std::endl;
         return 0;
     }
 
-    int64_t fileSize = (*unixlseek)(_fd, 0L, SEEK_END);
-    (*unixlseek)(_fd, 0L, SEEK_SET);
-    // Not seekable (pipe, socket, tty): never consume bytes from it.
-    if (fileSize < 0) {
+    // The descriptor's offset is the program's. It is not always 0 here: for
+    // fopen(..., "a") the C library has put it at the end of the file, where
+    // ftell() then reports it. So nothing below moves it: the size comes from
+    // fstat() and the bytes are read at an offset of their own.
+    struct stat st;
+    // Not a regular file (pipe, socket, tty): never consume bytes from it.
+    if (fstat(_fd, &st) != 0 || !S_ISREG(st.st_mode)) {
         return 0;
     }
+    int64_t fileSize = st.st_size;
 
     // A meta descriptor starts with the MONITOR0.1 magic line (see checkMeta()).
     // Peek at that header only; a tracked data file fails the test here, so it
-    // is never slurped into memory, whatever its size. The application's file
-    // position is restored either way.
+    // is never slurped into memory, whatever its size.
     static const std::string monitorVersion("MONITOR0.1");
+    // Too short to hold one: a new file, or a file of /proc, which has no size
+    // and makes up its content when it is read. Not read at all.
+    if (fileSize < (int64_t)monitorVersion.length()) {
+        return 0;
+    }
     char header[16] = {0};
-    int headerBytes = (*unixRead)(_fd, (void *)header, monitorVersion.length());
-    (*unixlseek)(_fd, 0L, SEEK_SET);
+    int headerBytes = (*unixPread)(_fd, (void *)header, monitorVersion.length(), 0);
     if (headerBytes != (int)monitorVersion.length() ||
         monitorVersion.compare(0, monitorVersion.length(), header, monitorVersion.length()) != 0) {
         return 0;
@@ -165,10 +174,7 @@ bool MonitorFile::readMetaInfo() {
         return 0;
     }
     char *meta = new char[fileSize + 1];
-    int ret = (*unixRead)(_fd, (void *)meta, fileSize);
-
-    // Restore file position to beginning so subsequent reads work correctly
-    (*unixlseek)(_fd, 0L, SEEK_SET);
+    int ret = (*unixPread)(_fd, (void *)meta, fileSize, 0);
 
     if (ret < 0) {
         // std::cout << "ERROR: Failed to read local metafile: " << strerror(errno) << std::endl;
@@ -344,14 +350,92 @@ bool MonitorFile::regularFile() {
     return _regularFile;
 }
 
+namespace {
+// Keeps the program's signal handlers off this thread for as long as it exists.
+// Not those of the six fault signals (SIGSEGV and the like), whether a fault
+// raised one or it was sent: blocked, a fault in the thread's own code would
+// end the program at once, past its handler.
+class SignalsBlocked {
+  public:
+    SignalsBlocked() {
+        sigset_t set;
+        sigfillset(&set);
+        for (int fault : {SIGSEGV, SIGBUS, SIGFPE, SIGILL, SIGTRAP, SIGSYS}) {
+            sigdelset(&set, fault);
+        }
+        _blocked = pthread_sigmask(SIG_BLOCK, &set, &_before) == 0;
+    }
+    ~SignalsBlocked() {
+        if (_blocked) {
+            pthread_sigmask(SIG_SETMASK, &_before, NULL);
+        }
+    }
+    SignalsBlocked(const SignalsBlocked &) = delete;
+    SignalsBlocked &operator=(const SignalsBlocked &) = delete;
+
+  private:
+    sigset_t _before;
+    bool _blocked;
+};
+} // namespace
+
 uint32_t MonitorFile::newFilePosIndex() {
-    uint32_t ret;
-    std::unique_lock<std::mutex> lock(_fpMutex);
-    ret = _filePos.add();
-    _streamRecorded.add();
-    _eof.push_back(false);
-    lock.unlock();
-    return ret;
+    // The fork prepare handler waits for this lock with the registry and fd map
+    // locks held, and has it for as long as the fork takes. So:
+    //  - while a thread has the lock, the program's signal handlers do not run
+    //    on it, except those of the six fault signals (see SignalsBlocked).
+    //    One that blocked (on a full pipe, say) would keep fork() waiting, and
+    //    with it every thread that needs a registry, among them the one the
+    //    handler waits for;
+    //  - a thread does not wait for the lock with its signals blocked. It
+    //    tries, and lets signals in between two tries;
+    //  - for the whole call, what the thread does counts as the library's own
+    //    I/O and waits for no registry: an allocator's mmap() in the update,
+    //    and the I/O of a signal handler between tries or when the mask is
+    //    given back, which a fork may be waiting for.
+    ScopedMonitorInternalIO own_io;
+    for (unsigned int tries = 0;; tries++) {
+        {
+            SignalsBlocked no_handlers;
+            std::unique_lock<CountedMutex> lock(_fpMutex, std::try_to_lock);
+            if (lock.owns_lock()) {
+                uint32_t ret = _filePos.add();
+                _streamRecorded.add();
+                _eof.push_back(false);
+                return ret;
+            }
+        }
+        // Taken: by another thread that opens the file, or by a fork(). Soon a
+        // pause instead of a yield, which lets a thread of lower priority that
+        // has the lock run. The pause is no cancellation point: the caller has
+        // opened a descriptor or stream that cancellation here would leak. Nor
+        // does it leave its errno to the caller.
+        if (tries < 64) {
+            std::this_thread::yield();
+        } else {
+            int cancel_state;
+            int saved_errno = errno;
+            pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancel_state);
+            struct timespec pause = {0, 100000};
+            nanosleep(&pause, NULL);
+            pthread_setcancelstate(cancel_state, NULL);
+            errno = saved_errno;
+        }
+    }
+}
+
+void MonitorFile::lockFilePositionsForFork() {
+    for (auto it = Trackable<std::string, MonitorFile *>::begin();
+         it != Trackable<std::string, MonitorFile *>::end(); ++it) {
+        it->second->_fpMutex.lock();
+    }
+}
+
+void MonitorFile::unlockFilePositionsForFork() {
+    for (auto it = Trackable<std::string, MonitorFile *>::begin();
+         it != Trackable<std::string, MonitorFile *>::end(); ++it) {
+        it->second->_fpMutex.unlock();
+    }
 }
 
 uint64_t MonitorFile::filePos(uint32_t index) {

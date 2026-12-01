@@ -93,7 +93,13 @@ public:
 // the I/O paths nest them (mmap takes a registry under the fd map lock, open
 // takes the trace-stat lock under a registry lock). Each is held only for an
 // in-memory update, so fork() waits briefly and the child gets them unlocked,
-// with the maps they guard intact. vLock and the per-stream locks are held
+// with the maps they guard intact. Last come the position locks of the files in
+// the registry (MonitorFile::newFilePosIndex()): a thread takes one with no
+// other DataLife lock held, after it has left the registry, and with the
+// program's signal handlers (except those of the fault signals) kept off it, so
+// it has the lock only for an update in memory. (A new file's first position
+// is added inside the registry, before another thread can see the file.)
+// vLock and the per-stream locks are held
 // across the real I/O call, which can take long, so fork() does not wait for
 // them; the child resets them instead.
 //
@@ -121,9 +127,11 @@ static void monitorForkPrepare(void) {
     Trackable<std::string, MonitorFile *>::registryLock().writerLock();
     Trackable<int, MonitorFileDescriptor *>::registryLock().writerLock();
     trackFileStatLock().lock();
+    MonitorFile::lockFilePositionsForFork();
 }
 
 static void monitorForkRelease(void) {
+    MonitorFile::unlockFilePositionsForFork();
     trackFileStatLock().unlock();
     Trackable<int, MonitorFileDescriptor *>::registryLock().writerUnlock();
     Trackable<std::string, MonitorFile *>::registryLock().writerUnlock();
@@ -147,6 +155,16 @@ static void monitorForkChild(void) {
     if (skippedForks != 0) {
         --skippedForks;
     } else {
+        // A thread that was about to read a registry may have counted itself
+        // as a reader after prepare saw none (ReaderWriterLock::readerLock()
+        // counts, then looks for a writer and takes the count back). The
+        // parent's thread takes it back; in the child it would stay, and the
+        // next writer would wait for it forever. This thread reads none. Done
+        // before the locks are released: a fork() from a signal handler in
+        // between must find this thread still holding locks, and take none.
+        Trackable<FILE *, MonitorFileStream *>::registryLock().resetAfterFork();
+        Trackable<std::string, MonitorFile *>::registryLock().resetAfterFork();
+        Trackable<int, MonitorFileDescriptor *>::registryLock().resetAfterFork();
         monitorForkRelease();
         vLock.resetAfterFork();
         for (auto it = Trackable<FILE *, MonitorFileStream *>::begin();
@@ -1127,14 +1145,26 @@ static bool monitoredStream(FILE *fp, MonitorFile *&file, unsigned int &pos) {
 
 int monitorFclose(MonitorFile *file, unsigned int pos, int fd, FILE *fp) {
   DPRINTF("Lib.cpp: In monitor fclose \n");
+  bool flush_failed = false;
+  int flush_errno = 0;
   if (fp) {
     StreamLock lock(fp);
     trackUnseenStreamIO(file, pos, fp);
-  }
-  // Push buffered stdio data to the descriptor first, so the size captured in
-  // TrackFile::close() (fstat while the fd is open) is the final one.
-  if (fp && unixfflush) {
-    (*unixfflush)(fp);
+    // Push buffered stdio data to the descriptor first, so the size captured in
+    // TrackFile::close() (fstat while the fd is open) is the final one. Only if
+    // there is any: on a stream the program was reading, fflush() moves the
+    // descriptor's offset back to where the program has read to. A process that
+    // shares the offset (the parent, after fork()) then reads on from there, and
+    // gets again what it already has in its own buffer. Under the stream's
+    // lock, like every look at its buffer.
+    // If the data cannot be written (a full disk), the C library drops it, and
+    // the fclose() below finds an empty buffer and succeeds: keep the error.
+    // The result, not errno, says that it failed: a wide character that cannot
+    // be converted fails the flush and leaves errno as it was.
+    if (unixfflush && __fpending(fp) > 0 && (*unixfflush)(fp) != 0) {
+      flush_failed = true;
+      flush_errno = errno;
+    }
   }
 #ifdef TRACKFILECHANGES
   // Once, however many patterns the name matches.
@@ -1149,7 +1179,13 @@ int monitorFclose(MonitorFile *file, unsigned int pos, int fd, FILE *fp) {
 // #ifdef TRACKFILECHANGES
 //     return 0;
 // #else
-    return (*unixfclose)(fp);
+    int ret = (*unixfclose)(fp);
+    if (ret == 0 && flush_failed) {
+        // What fclose() returns by itself when it cannot write the buffer.
+        errno = flush_errno;
+        ret = EOF;
+    }
+    return ret;
 // #endif
 }
 

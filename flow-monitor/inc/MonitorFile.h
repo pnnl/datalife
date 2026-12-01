@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "Connection.h"
+#include "HeldLocks.h"
 #include "Loggable.h"
 #include "Trackable.h"
 
@@ -87,6 +88,12 @@ class MonitorFile : public Loggable, public Trackable<std::string, MonitorFile *
     static bool renameMonitorFile(const std::string &from, const std::string &to, bool &open);
     // Whether the base name of path matches one of DATALIFE_FILE_PATTERNS.
     static bool matchesPatterns(const std::string &path);
+    // For the fork handlers in Lib.cpp, called with the file registry's writer
+    // lock held: take, and release, the position lock of every file. No thread
+    // is then adding a position at the moment of the fork, and the child's copy
+    // of each lock is free.
+    static void lockFilePositionsForFork();
+    static void unlockFilePositionsForFork();
 
     MonitorFile::Type type();
     std::string name();
@@ -119,7 +126,13 @@ class MonitorFile : public Loggable, public Trackable<std::string, MonitorFile *
     std::string _metaName;
     bool _traced; // matched a pattern under a name it no longer has
 
-    std::mutex _fpMutex;
+    // Guards adding a position. The fork prepare handler takes it for every
+    // file, so a thread that adds a position has it only for an update in
+    // memory: it takes no other DataLife lock meanwhile, and the program's
+    // signal handlers, except those of the six fault signals (SIGSEGV and the
+    // like), do not run on it (see newFilePosIndex()). Counted, like the other
+    // locks the prepare handler takes.
+    CountedMutex _fpMutex;
     FilePositions _filePos;
     FilePositions _streamRecorded; // for each position, streamRecorded() + 1
     std::vector<bool> _eof;
