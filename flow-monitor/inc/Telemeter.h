@@ -138,6 +138,14 @@ TELEMETER_HIDDEN void telemeterTaskEnd(uint64_t started_ns, double io_time_s, ui
 // writes no report file. False until telemeterStart() has run.
 TELEMETER_HIDDEN bool telemeterOn();
 
+// With the files chosen the monitor tracks no path whose spelling holds
+// "tty", to keep away from terminals. With the client library chosen a file
+// opened under such a path is tracked where it matches a pattern
+// (/tmp/pttyake3qp/a.vcf), and this says of the open descriptor whether it
+// is one to leave out all the same: a terminal that was opened under a path
+// with those letters.
+TELEMETER_HIDDEN bool telemeterTerminalUnderTty(int fd, const char *path);
+
 // The key a tracked file is counted under while the client library is
 // chosen: the file's own, from the kernel's answer about the open
 // descriptor, and not the name the program spelled. Its device, its inode

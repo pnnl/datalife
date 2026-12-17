@@ -270,6 +270,16 @@ bool telemeterOn() {
     return on;
 }
 
+bool telemeterTerminalUnderTty(int fd, const char *path) {
+    if (strstr(path, "tty") == nullptr) {
+        return false;
+    }
+    const int saved = errno; // the program's errno is the program's
+    const bool terminal = isatty(fd) == 1;
+    errno = saved;
+    return terminal;
+}
+
 // The key of what statx(dirfd, path, flags) names: telemeterFileKey() and
 // telemeterPathKey() in Telemeter.h.
 static bool fileKey(int dirfd, const char *path, int flags, std::string &key, bool &regular) {

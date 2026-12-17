@@ -28,6 +28,9 @@
 #include "RSocketAdapter.h"
 #include "Request.h"
 #include "HeldLocks.h"
+#ifdef PORTUS_TELEMETER
+#include "Telemeter.h"
+#endif
 #include "ReaderWriterLock.h"
 #include "MonitorFile.h"
 #include "MonitorFileDescriptor.h"
@@ -344,6 +347,33 @@ inline auto innerWrapper(FILE *fp, bool &isMonitorFile, Func monitorFun, FuncLoc
   return localFun(args...);
 }
 
+#ifdef PORTUS_TELEMETER
+// Whether the real call opens a file: open, open64, openat, openat64, fopen
+// and fopen64 do, the stat family does not.
+template <typename FuncPosix>
+static inline bool opensFile(FuncPosix) { return false; }
+static inline bool opensFile(unixopen_t) { return true; }
+static inline bool opensFile(unixopenat_t) { return true; }
+static inline bool opensFile(unixfopen_t) { return true; }
+
+// With the client library chosen, an open of a path that holds "tty" and
+// matches a pattern goes on to be tracked like any other open of a path that
+// matches one. A terminal among them is told by its descriptor once it is
+// open, in MonitorFile::addNewMonitorFile().
+template <typename FuncPosix>
+static inline bool telemeterTracksTtyPath(const char *pathname, FuncPosix posixFun) {
+    if (!telemeterOn() || !opensFile(posixFun)) {
+        return false;
+    }
+    for (const auto &pattern : patterns) {
+        if (fnmatch(pattern.c_str(), get_basename(pathname), 0) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+#endif
+
 template <typename Func, typename FuncPosix, typename... Args>
 inline auto innerWrapper(const char *pathname, bool &isMonitorFile, Func monitorFun, FuncPosix posixFun, Args... args) {
   std::string path;
@@ -351,7 +381,11 @@ inline auto innerWrapper(const char *pathname, bool &isMonitorFile, Func monitor
   MonitorFile::Type type;
   
   std::string test_tty(pathname);
-  if(test_tty.find("tty") != std::string::npos) {
+  if(test_tty.find("tty") != std::string::npos
+#ifdef PORTUS_TELEMETER
+     && !telemeterTracksTtyPath(pathname, posixFun)
+#endif
+     ) {
     return posixFun(args...);
   }
 

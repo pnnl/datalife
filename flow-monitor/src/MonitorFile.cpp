@@ -468,6 +468,9 @@ MonitorFile *MonitorFile::addNewMonitorFile(MonitorFile::Type type, std::string 
      
     if (type == MonitorFile::TrackLocal) {
 #ifdef PORTUS_TELEMETER
+        if (telemeterOn() && fd >= 0 && telemeterTerminalUnderTty(fd, fileName.c_str())) {
+            return NULL; // left out, as the monitor's test of the path's letters leaves it out
+        }
         // With the client library chosen the file is counted under its own key,
         // found before its object is: so the object and every count are the
         // file's, whatever name it was opened under.
