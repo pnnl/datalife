@@ -403,7 +403,11 @@ inline auto innerWrapper(const char *pathname, bool &isMonitorFile, Func monitor
     }
   }
 
-  if (init && checkMeta(pathname, path, file, type)) {
+  if (init
+#ifdef PORTUS_TELEMETER
+     && !telemeterOn() // no open, read and close of the monitor's own before each of the program's
+#endif
+     && checkMeta(pathname, path, file, type)) {
     isMonitorFile = true;
     // DPRINTF("monitorfun With file %s\n", pathname);
     return monitorFun(file, path, type, args...);
