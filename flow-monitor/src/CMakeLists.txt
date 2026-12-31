@@ -108,6 +108,20 @@ if(PORTUS_TELEMETER)
     set(MONITOR_HOOKS ${CMAKE_CURRENT_SOURCE_DIR}/hooks.map)
     target_link_libraries(monitor "-Xlinker --version-script=\"${MONITOR_HOOKS}\"")
     set_target_properties(monitor PROPERTIES LINK_DEPENDS ${MONITOR_HOOKS})
+    # The C++ runtime inside the library, where the compiler has it as an
+    # archive that a shared library can take: a program that needs none then
+    # does not load one for the monitor's sake. The program's own, where it
+    # has one, is not touched, since the names of this one are not shown.
+    include(CheckCXXSourceCompiles)
+    unset(MONITOR_HAS_STATIC_CXX_RUNTIME CACHE) # looked for at each configuring: it may have been installed since
+    set(CMAKE_REQUIRED_FLAGS "-shared -fPIC -static-libstdc++")
+    check_cxx_source_compiles("#include <iostream>\nint main() { std::cerr << 1; return 0; }" MONITOR_HAS_STATIC_CXX_RUNTIME)
+    unset(CMAKE_REQUIRED_FLAGS)
+    if(MONITOR_HAS_STATIC_CXX_RUNTIME)
+        target_link_libraries(monitor -static-libstdc++)
+    else()
+        message(WARNING "The compiler has no static C++ runtime for a shared library. The monitor is built all the same, and each program that loads it also loads libstdc++.so, which makes its start longer. On Red Hat and its relatives the package is libstdc++-static.")
+    endif()
 endif()
 install(TARGETS monitor LIBRARY DESTINATION lib)
  
