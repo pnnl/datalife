@@ -91,6 +91,9 @@ if(PORTUS_TELEMETER)
     # The same names, as the linker takes them to keep what the archives define inside the monitor.
     string(REPLACE ";" ":" PORTUS_TELEMETER_ARCHIVES_KEPT_IN "${PORTUS_TELEMETER_ARCHIVE_NAMES}")
     message(STATUS "PORTUS telemeter client library: ${PORTUS_TELEMETER_ROOT_FULL}")
+    # For the settings that the whole library has one of (inc/Config.h).
+    set(CMAKE_CXX_STANDARD 17)
+    set(CMAKE_CXX_STANDARD_REQUIRED ON)
 endif()
 
 #****************************************************************************
