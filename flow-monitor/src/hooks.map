@@ -1,0 +1,21 @@
+/* What libmonitor.so shows to the programs that load it, in a build with
+   PORTUS_TELEMETER (CMakeLists.txt): the functions of the C library that the
+   monitor puts its own in front of, and nothing else. A name that is shown can
+   be another library's instead, so at each program's start the loader looks up
+   every use that the monitor itself makes of it; one that is not shown is
+   settled when the library is linked. A new hook in Lib.cpp is written down
+   here, or no program calls it. */
+{
+global:
+    open; open64; openat; openat64; __open_2; __open64_2; __openat_2; __openat64_2; close;
+    read; write; readv; writev; pread; pread64; pwrite; pwrite64; __read_chk; __pread_chk; __pread64_chk;
+    lseek; lseek64; fsync; mmap; rename; renameat; renameat2;
+    fopen; fopen64; fdopen; fclose; fflush; fread; fread_unlocked; __fread_chk; __fread_unlocked_chk; fwrite; vfprintf;
+    fgetc; fgets; fgets_unlocked; __fgets_chk; __fgets_unlocked_chk; fputc; fputs; feof;
+    fseek; fseeko; fseeko64; ftell; rewind; __uflow; __underflow; __overflow;
+    /* __xstat, __xstat64, __lxstat and __lxstat64: hooks where glibc is older than 2.33, whose header
+       declares them as C functions. By pattern, since lld takes no whole name that is not there. */
+    __xstat*; __lxstat*;
+local:
+    *;
+};

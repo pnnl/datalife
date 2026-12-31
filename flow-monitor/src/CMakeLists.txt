@@ -104,6 +104,10 @@ if(PORTUS_TELEMETER)
     target_include_directories(monitor PRIVATE ${PORTUS_TELEMETER_INCLUDE_DIR})
     target_link_libraries(monitor ${PORTUS_TELEMETER_ARCHIVES}
         -Wl,--exclude-libs,${PORTUS_TELEMETER_ARCHIVES_KEPT_IN})
+    # Of the monitor's own names, only its hooks are shown.
+    set(MONITOR_HOOKS ${CMAKE_CURRENT_SOURCE_DIR}/hooks.map)
+    target_link_libraries(monitor "-Xlinker --version-script=\"${MONITOR_HOOKS}\"")
+    set_target_properties(monitor PROPERTIES LINK_DEPENDS ${MONITOR_HOOKS})
 endif()
 install(TARGETS monitor LIBRARY DESTINATION lib)
  
